@@ -9,7 +9,10 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 from app.analytics import (
@@ -20,6 +23,7 @@ from app.analytics import (
     get_program_payload,
 )
 from app.db import (
+    db_session,
     get_setting,
     upsert_program_sessions,
     upsert_program_weeks,
@@ -27,18 +31,28 @@ from app.db import (
 )
 from app.knowledge_base import CLIMBING_METHOD_CATALOG
 
+DEFAULT_CLI_TIMEOUT_SEC = 420.0
+_QUOTA_CACHE: dict[str, Any] = {"ts": 0.0, "lines": []}
+
 MODEL_OPTIONS: dict[str, dict[str, Any]] = {
     "carbon_high": {
         "id": "carbon_high",
         "label": "Gemini 4 Carbon (High)",
-        "description": "Deep coaching reasoning, multi-week pattern analysis & periodization.",
+        "description": "Deepest coaching reasoning & multi-week periodization (~2–3.5 min).",
         "cli_model": "gemini-4-carbon-high",
         "effort": "high",
+    },
+    "carbon_medium": {
+        "id": "carbon_medium",
+        "label": "Gemini 4 Carbon (Medium)",
+        "description": "Balanced deep reasoning with faster turnaround (~30–60s).",
+        "cli_model": "gemini-4-carbon-medium",
+        "effort": "medium",
     },
     "neon": {
         "id": "neon",
         "label": "Neon",
-        "description": "Fast, balanced Gemini 4 model for quick debriefs & Q&A.",
+        "description": "Fast, balanced Gemini 4 model for quick debriefs & Q&A (~15–35s).",
         "cli_model": "gemini-4-neon-high",
         "effort": "high",
     },
@@ -106,8 +120,11 @@ def find_agy_binary() -> str | None:
 async def _run_cmd(args: list[str], timeout: float = 15.0) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *args,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        cwd=tempfile.gettempdir(),
+        limit=8 * 1024 * 1024,
     )
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -118,6 +135,22 @@ async def _run_cmd(args: list[str], timeout: float = 15.0) -> tuple[int, str, st
     return proc.returncode or 0, out_b.decode("utf-8", errors="replace"), err_b.decode("utf-8", errors="replace")
 
 
+async def _get_quota_summary(agy_bin: str) -> list[str]:
+    now = time.monotonic()
+    if now - _QUOTA_CACHE["ts"] < 60.0 and _QUOTA_CACHE["lines"]:
+        return list(_QUOTA_CACHE["lines"])
+    rc, out, _ = await _run_cmd([agy_bin, "usage"], timeout=6.0)
+    lines = [
+        ln.split("\r")[-1].strip()
+        for ln in out.splitlines()
+        if "Limit Remaining" in ln
+    ]
+    if rc == 0 and lines:
+        _QUOTA_CACHE["ts"] = now
+        _QUOTA_CACHE["lines"] = lines
+    return lines
+
+
 async def get_agy_status(conn: sqlite3.Connection) -> dict[str, Any]:
     agy_bin = find_agy_binary()
     if not agy_bin:
@@ -126,6 +159,7 @@ async def get_agy_status(conn: sqlite3.Connection) -> dict[str, Any]:
             "agy_path": None,
             "authenticated": False,
             "available_models_raw": "",
+            "quota_lines": [],
             "models": list(MODEL_OPTIONS.values()),
             "setup_commands": [
                 "brew install --cask antigravity-cli",
@@ -135,6 +169,7 @@ async def get_agy_status(conn: sqlite3.Connection) -> dict[str, Any]:
         }
 
     rc_auth, out_auth, err_auth = await _run_cmd([agy_bin, "login", "--status"], timeout=8.0)
+    quota_lines = await _get_quota_summary(agy_bin) if rc_auth == 0 else []
 
     resolved = []
     for key, cfg in MODEL_OPTIONS.items():
@@ -151,6 +186,7 @@ async def get_agy_status(conn: sqlite3.Connection) -> dict[str, Any]:
         "authenticated": rc_auth == 0,
         "auth_detail": auth_text,
         "available_models_raw": "",
+        "quota_lines": quota_lines,
         "models": resolved,
         "setup_commands": ["agy login"] if rc_auth != 0 else [],
         "message": auth_text if rc_auth == 0 else "Click 'Sign In to Activate AI Coach' to sign in with Google.",
@@ -174,9 +210,9 @@ def spawn_agy_login() -> dict[str, Any]:
     }
 
 
-def build_coach_context_pack(conn: sqlite3.Connection) -> str:
+def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) -> str:
     """Build a dense, verified Markdown Context Pack incorporating White Paper rules, Sleep Score, & Feeling Strong."""
-    health = compute_health_readiness_series(conn, limit=90)
+    health = compute_health_readiness_series(conn, limit=60 if compact else 90)
     finger = enrich_finger_sessions(conn)
     climbing = compute_climbing_with_watch(conn)
     weekly = compute_weekly_summary_and_plan(conn)
@@ -204,7 +240,9 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
     lines.append("\n## 2. DYNAMIC PROGRAM (RECENT & UPCOMING WEEKS)")
     cur_wk = weekly["current_week_code"]
     recent_and_upcoming = [pw for pw in program["weeks"] if pw["week_code"] >= cur_wk]
-    prior_weeks = [pw for pw in program["weeks"] if pw["week_code"] < cur_wk][-2:]
+    prior_weeks = [pw for pw in program["weeks"] if pw["week_code"] < cur_wk][-(1 if compact else 2) :]
+    if compact:
+        recent_and_upcoming = recent_and_upcoming[:3]
     for pw in prior_weeks + recent_and_upcoming:
         marker = " <-- CURRENT WEEK" if pw["week_code"] == cur_wk else ""
         deload_tag = " [DE-LOAD]" if pw["is_deload"] else ""
@@ -217,17 +255,19 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
             )
         for ac in pw.get("actual_climbing", []):
             slp = f" SleepOK={'OK' if ac.get('sleep_ok') == 1 else ('NOK' if ac.get('sleep_ok') == 0 else '?')}"
+            note_limit = 160 if compact else 280
             lines.append(
                 f"  * Logged Climb ({ac['date']} {ac['weekday']}): {ac.get('session_type')}/{ac.get('drill_type')} ({ac.get('rope_mode')}) | "
-                f"FeelStrong={ac.get('feeling_strong')}/5{slp} RPE={ac['rpe']} Pump={ac['peak_pump']} | Notes: {ac['raw_notes'][:280]}"
+                f"FeelStrong={ac.get('feeling_strong')}/5{slp} RPE={ac['rpe']} Pump={ac['peak_pump']} | Notes: {ac['raw_notes'][:note_limit]}"
             )
         for af in pw.get("actual_finger", []):
             lines.append(
                 f"  * Logged Finger ({af['date']}): {af['protocol_type']} {af['edge_mm']}mm @ {af['weight_kg']}kg ({af['pct_bw']}% BW) | FeelStrong={af.get('feeling_strong')}/5"
             )
 
-    lines.append("\n## 3. FINGER STRENGTH PROGRESSION (LAST 20 SESSIONS)")
-    for f in finger[-20:]:
+    finger_slice = finger[-10:] if compact else finger[-20:]
+    lines.append(f"\n## 3. FINGER STRENGTH PROGRESSION (LAST {len(finger_slice)} SESSIONS)")
+    for f in finger_slice:
         load_str = (
             f"{f['weight_kg']}kg ({f['pct_bw']}% BW, eff={f['effective_load_kg']}kg)"
             if f["weight_kg"] is not None
@@ -240,8 +280,10 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
             f"RIR L:{f['rir_left']} R:{f['rir_right']} | FeelingStrong={f.get('feeling_strong')}/5"
         )
 
-    lines.append("\n## 4. RECENT CLIMBING & WATCH TELEMETRY (LAST 15 SESSIONS)")
-    for c in climbing["sessions"][-15:]:
+    climb_slice = climbing["sessions"][-8:] if compact else climbing["sessions"][-15:]
+    lines.append(f"\n## 4. RECENT CLIMBING & WATCH TELEMETRY (LAST {len(climb_slice)} SESSIONS)")
+    note_max = 180 if compact else 340
+    for c in climb_slice:
         watch_info = ""
         if c["watch_segments"]:
             segs = ", ".join(f"{w['duration_min']}m avgHR={w['hr_avg']}" for w in c["watch_segments"])
@@ -253,7 +295,7 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
         lines.append(
             f"- {c['date']} ({c['week_code']} {c['weekday']}){dl}: {c.get('session_type')} / {c.get('drill_type')} ({c.get('rope_mode')}) | "
             f"FeelStrong={c.get('feeling_strong')}/5{slp_s} RPE={c['rpe']} Pump={c['peak_pump']} Grades=[{c['grades_summary']}]{gc}{watch_info}\n"
-            f"  Summary: {c['raw_notes'][:340]}"
+            f"  Summary: {c['raw_notes'][:note_max]}"
         )
 
     lines.append("\n## 5. APPLE WATCH SE 2 SLEEP SCORE & 60-DAY BASELINES")
@@ -268,7 +310,7 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
             f"HRV={b['hrv_60d_avg_ms']} ms (range {b['hrv_60d_low_ms']}–{b['hrv_60d_high_ms']}), "
             f"RHR={b['rhr_60d_avg_bpm']} bpm (range {b['rhr_60d_low_bpm']}–{b['rhr_60d_high_bpm']}), RespRate={b['resp_28d_avg']} br/min"
         )
-        for d in health["series"][-10:]:
+        for d in health["series"][-(7 if compact else 10) :]:
             slp_h = round(d["sleep_total_min"] / 60.0, 2) if d["sleep_total_min"] else None
             lines.append(
                 f"  - {d['date']}: SleepScore={d['sleep_score']}/100 ({slp_h}h, Deep={d['sleep_deep_min']}m REM={d['sleep_rem_min']}m) | "
@@ -276,6 +318,232 @@ def build_coach_context_pack(conn: sqlite3.Connection) -> str:
             )
 
     return "\n".join(lines)
+
+
+def _sse(data: dict[str, Any]) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+def _extract_cli_json_response(raw: str) -> str:
+    txt = raw.strip()
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, dict):
+            for field in ("response", "text", "content", "output", "result"):
+                if isinstance(parsed.get(field), str) and parsed[field].strip():
+                    return parsed[field].strip()
+    except json.JSONDecodeError:
+        pass
+    return txt
+
+
+def _build_coach_prompt(mode: str, question: str, context_pack: str) -> str:
+    return (
+        "You are an elite sport climbing & finger-strength coach.\n"
+        "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads. "
+        "All verified athlete logs, Feeling Strong (1–5) ratings, Apple Watch SE 2 telemetry, dynamic training program, and 6-Pathway evidence rules are inline below.\n"
+        "Use clear, simple English (avoid technical jargon). Do not give clinical injury diagnoses or weight-loss prescriptions.\n"
+        "Be specific, quantitative (cite exact dates, wk codes, %BW, Feeling Strong, Sleep Score, Pump, RPE, HR drift), and actionable.\n\n"
+        f"## ATHLETE REQUEST ({mode})\n{question}\n\n"
+        "---\n\n"
+        f"{context_pack}"
+    )
+
+
+def _build_adaptation_prompt(context_pack: str, cur_wk: str, athlete_note: str) -> str:
+    valid_drills = {
+        stype: [d["id"] for d in items] for stype, items in CLIMBING_METHOD_CATALOG.items()
+    }
+    return (
+        "You are an elite sport climbing & finger-strength coach.\n"
+        "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads.\n"
+        "Review the Athlete Context Pack and return ONLY a valid JSON object adapting ONLY the next 2 to 3 upcoming weeks "
+        f"starting from {cur_wk} (maximum 3 weeks in proposed_weeks) using clear, simple English.\n"
+        "Keep insights_markdown to 3–5 concise bullet points, and keep each prescription_summary and stop_rule to 1–2 short, clear sentences.\n"
+        "Valid session_type values: 'Endurance', 'Power Endurance', 'Strength'.\n"
+        f"Valid drill_type IDs by session_type: {json.dumps(valid_drills)}.\n\n"
+        f"Athlete request / context note: {athlete_note or 'Optimize the next 2–3 weeks based on recent Feeling Strong scores, Sleep OK/NOK, Pump, RPE, and the active training goal.'}\n\n"
+        "Return ONLY valid JSON with this exact structure:\n"
+        "{\n"
+        '  "insights_markdown": "## Summary\\n- Bullet 1\\n- Bullet 2",\n'
+        '  "proposed_weeks": [\n'
+        "    {\n"
+        '      "week_code": "wk_next",\n'
+        '      "phase_label": "...",\n'
+        '      "is_deload": 0,\n'
+        '      "week_notes": "...",\n'
+        '      "sessions": [\n'
+        "        {\n"
+        '          "id": "prog-wk_next-tuesday",\n'
+        '          "weekday": "Tuesday",\n'
+        '          "iso_weekday": 2,\n'
+        '          "date": "YYYY-MM-DD",\n'
+        '          "is_deload": 0,\n'
+        '          "session_type": "Endurance",\n'
+        '          "drill_type": "arc",\n'
+        '          "rope_mode": "Auto-Belay",\n'
+        '          "prescription_summary": "...",\n'
+        '          "stop_rule": "...",\n'
+        '          "technique_cue": "Steady Breathing & Pace",\n'
+        '          "include_finger": 1,\n'
+        '          "finger_prescription": "Pickup Block 3x4 @ 25.0kg (10mm Half Crimp)",\n'
+        '          "finger_sets": 3,\n'
+        '          "finger_reps": 4,\n'
+        '          "finger_weight_kg": 25.0\n'
+        "        }\n"
+        "      ]\n"
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        f"{context_pack}"
+    )
+
+
+def _format_cli_error(model_label: str, cli_model: str, raw_detail: str, rc: int) -> str:
+    detail = raw_detail.strip() or f"agy exited with code {rc}"
+    low = detail.lower()
+    if "quota" in low or "exhausted" in low or "limit" in low:
+        return (
+            f"{model_label} ({cli_model}) quota appears exhausted or rate-limited: {detail[:300]} "
+            "Try switching to Neon or Gemini 4 Carbon (Medium)."
+        )
+    return f"AI Coach run failed ({model_label} / {cli_model}): {detail[:450]}"
+
+
+async def _stream_agy_prompt(
+    agy_bin: str,
+    cli_model: str,
+    model_label: str,
+    prompt: str,
+    timeout: float = DEFAULT_CLI_TIMEOUT_SEC,
+) -> AsyncIterator[dict[str, Any]]:
+    cmd = [
+        agy_bin,
+        "-p",
+        prompt,
+        "--model",
+        cli_model,
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+    ]
+    t0 = time.monotonic()
+    yield {
+        "type": "stage",
+        "stage": "launching",
+        "message": f"Starting {model_label} ({cli_model})...",
+        "elapsed_sec": 0.1,
+    }
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=tempfile.gettempdir(),
+        limit=8 * 1024 * 1024,
+    )
+
+    current_stage = "launching"
+    current_msg = f"Starting {model_label}..."
+    acc_text = ""
+    final_response = ""
+    usage: dict[str, Any] = {}
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            elapsed = round(time.monotonic() - t0, 1)
+            if elapsed > timeout:
+                raise RuntimeError(
+                    f"{model_label} ({cli_model}) exceeded {int(timeout)}s limit. "
+                    "Try Gemini 4 Carbon (Medium) or Neon for faster turnaround."
+                )
+
+            try:
+                raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=2.0)
+            except asyncio.TimeoutError:
+                elapsed = round(time.monotonic() - t0, 1)
+                if elapsed > timeout:
+                    raise RuntimeError(
+                        f"{model_label} ({cli_model}) exceeded {int(timeout)}s limit. "
+                        "Try Gemini 4 Carbon (Medium) or Neon for faster turnaround."
+                    )
+                yield {
+                    "type": "heartbeat",
+                    "stage": current_stage,
+                    "message": current_msg,
+                    "elapsed_sec": elapsed,
+                    "chars_received": len(acc_text),
+                }
+                continue
+
+            if not raw_line:
+                break
+
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+
+            ev = obj.get("event")
+            elapsed = round(time.monotonic() - t0, 1)
+
+            if ev == "init":
+                current_stage = "thinking"
+                current_msg = f"{model_label} connected — analyzing logs, Feeling Strong & Watch recovery..."
+                yield {
+                    "type": "stage",
+                    "stage": current_stage,
+                    "message": current_msg,
+                    "elapsed_sec": elapsed,
+                }
+            elif ev == "step_update":
+                su = obj.get("step_update") or {}
+                delta = su.get("text_delta") or ""
+                if su.get("usage"):
+                    usage = su["usage"]
+                if delta:
+                    current_stage = "streaming"
+                    current_msg = f"{model_label} is writing response..."
+                    acc_text += delta
+                    yield {
+                        "type": "delta",
+                        "stage": current_stage,
+                        "message": current_msg,
+                        "delta": delta,
+                        "chars_received": len(acc_text),
+                        "elapsed_sec": elapsed,
+                    }
+            elif ev == "result":
+                res_obj = obj.get("result") or {}
+                if res_obj.get("usage"):
+                    usage = res_obj["usage"]
+                if isinstance(res_obj.get("response"), str) and res_obj["response"].strip():
+                    final_response = res_obj["response"].strip()
+
+        rc = await proc.wait()
+        if rc != 0:
+            err_txt = ""
+            if proc.stderr is not None:
+                err_b = await proc.stderr.read()
+                err_txt = err_b.decode("utf-8", errors="replace")
+            raise RuntimeError(_format_cli_error(model_label, cli_model, err_txt or acc_text, rc))
+
+        yield {
+            "type": "_final",
+            "text": (final_response or acc_text).strip(),
+            "elapsed_sec": round(time.monotonic() - t0, 2),
+            "usage": usage,
+        }
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
 
 
 async def run_coach_query(
@@ -293,25 +561,14 @@ async def run_coach_query(
 
     model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS[model_key])
     cli_model = model_cfg["cli_model"]
-    effort = model_cfg.get("effort", "high")
 
     mode_prompt = COACH_MODES.get(mode, {}).get("prompt", "")
     question = custom_question.strip() or mode_prompt or "Give me a concise coaching assessment based on my data."
     if custom_question.strip() and mode_prompt and mode != "custom":
         question = f"{mode_prompt}\n\nAdditional athlete question: {custom_question.strip()}"
 
-    context_pack = build_coach_context_pack(conn)
-
-    full_prompt = (
-        "You are an elite sport climbing & finger-strength coach.\n"
-        "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads. "
-        "All verified athlete logs, Feeling Strong (1–5) ratings, Apple Watch SE 2 telemetry, dynamic training program, and 6-Pathway evidence rules are inline below.\n"
-        "Use clear, simple English (avoid technical jargon). Do not give clinical injury diagnoses or weight-loss prescriptions.\n"
-        "Be specific, quantitative (cite exact dates, wk codes, %BW, Feeling Strong, Sleep Score, Pump, RPE, HR drift), and actionable.\n\n"
-        f"## ATHLETE REQUEST ({mode})\n{question}\n\n"
-        "---\n\n"
-        f"{context_pack}"
-    )
+    context_pack = build_coach_context_pack(conn, compact=False)
+    full_prompt = _build_coach_prompt(mode, question, context_pack)
 
     agy_bin = status["agy_path"]
     cmd = [
@@ -320,30 +577,19 @@ async def run_coach_query(
         full_prompt,
         "--model",
         cli_model,
-        "--effort",
-        effort,
         "--output-format",
         "json",
+        "--disable-slash-commands",
     ]
 
     t0 = time.monotonic()
-    rc, stdout, stderr = await _run_cmd(cmd, timeout=180.0)
+    rc, stdout, stderr = await _run_cmd(cmd, timeout=DEFAULT_CLI_TIMEOUT_SEC)
     elapsed = round(time.monotonic() - t0, 2)
 
     if rc != 0:
-        detail = (stderr or stdout or f"agy exited with code {rc}").strip()
-        raise RuntimeError(f"AI Coach run failed ({model_cfg['label']} / {cli_model}): {detail[:500]}")
+        raise RuntimeError(_format_cli_error(model_cfg["label"], cli_model, stderr or stdout, rc))
 
-    response_text = stdout.strip()
-    try:
-        parsed = json.loads(response_text)
-        if isinstance(parsed, dict):
-            for field in ("response", "text", "content", "output", "result"):
-                if isinstance(parsed.get(field), str) and parsed[field].strip():
-                    response_text = parsed[field].strip()
-                    break
-    except json.JSONDecodeError:
-        pass
+    response_text = _extract_cli_json_response(stdout)
 
     now = utc_now_iso()
     cur = conn.execute(
@@ -366,6 +612,80 @@ async def run_coach_query(
         "response_markdown": response_text,
         "duration_sec": elapsed,
     }
+
+
+async def stream_coach_query_sse(
+    db_path: Path,
+    model_key: str,
+    mode: str,
+    custom_question: str = "",
+) -> AsyncIterator[str]:
+    if model_key not in MODEL_OPTIONS:
+        model_key = "carbon_high"
+
+    try:
+        with db_session(db_path) as conn:
+            status = await get_agy_status(conn)
+            if not status["agy_found"] or not status["authenticated"]:
+                yield _sse({"type": "error", "message": status["message"]})
+                return
+            model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS[model_key])
+            cli_model = model_cfg["cli_model"]
+            mode_prompt = COACH_MODES.get(mode, {}).get("prompt", "")
+            question = custom_question.strip() or mode_prompt or "Give me a concise coaching assessment based on my data."
+            if custom_question.strip() and mode_prompt and mode != "custom":
+                question = f"{mode_prompt}\n\nAdditional athlete question: {custom_question.strip()}"
+            context_pack = build_coach_context_pack(conn, compact=False)
+
+        yield _sse({
+            "type": "stage",
+            "stage": "preparing",
+            "message": f"Prepared Athlete Context Pack ({len(context_pack.splitlines())} lines)...",
+            "elapsed_sec": 0.1,
+        })
+
+        full_prompt = _build_coach_prompt(mode, question, context_pack)
+        final_item: dict[str, Any] | None = None
+        async for ev in _stream_agy_prompt(status["agy_path"], cli_model, model_cfg["label"], full_prompt):
+            if ev["type"] == "_final":
+                final_item = ev
+            else:
+                yield _sse(ev)
+
+        if not final_item:
+            raise RuntimeError("AI Coach stream ended unexpectedly without a final response.")
+
+        response_text = final_item["text"]
+        elapsed = final_item["elapsed_sec"]
+        now = utc_now_iso()
+        with db_session(db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO coach_conversations (
+                    created_at, model_requested, model_resolved, mode, prompt_question,
+                    context_snapshot, response_markdown, duration_sec
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (now, model_cfg["label"], cli_model, mode, question, context_pack, response_text, elapsed),
+            )
+            conv_id = cur.lastrowid
+
+        yield _sse({
+            "type": "done",
+            "payload": {
+                "id": conv_id,
+                "created_at": now,
+                "model_requested": model_cfg["label"],
+                "model_resolved": cli_model,
+                "mode": mode,
+                "prompt_question": question,
+                "response_markdown": response_text,
+                "duration_sec": elapsed,
+                "usage": final_item.get("usage") or {},
+            },
+        })
+    except Exception as exc:
+        yield _sse({"type": "error", "message": str(exc)})
 
 
 def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_note: str = "") -> dict[str, Any]:
@@ -452,6 +772,14 @@ def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_not
     }
 
 
+def _parse_adaptation_json(raw: str) -> dict[str, Any]:
+    txt = _extract_cli_json_response(raw)
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        raise RuntimeError("Model response did not contain a valid JSON adaptation payload.")
+    return json.loads(m.group(0))
+
+
 async def propose_program_adaptation(
     conn: sqlite3.Connection,
     model_key: str = "carbon_high",
@@ -466,83 +794,93 @@ async def propose_program_adaptation(
 
     model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS.get(model_key, MODEL_OPTIONS["carbon_high"]))
     cli_model = model_cfg["cli_model"]
-    effort = model_cfg.get("effort", "high")
 
-    context_pack = build_coach_context_pack(conn)
-    valid_drills = {
-        stype: [d["id"] for d in items] for stype, items in CLIMBING_METHOD_CATALOG.items()
-    }
-
-    prompt = (
-        "You are an elite sport climbing & finger-strength coach.\n"
-        "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads.\n"
-        "Review the Athlete Context Pack and return a JSON object adapting the upcoming weeks of the dynamic training program using clear, simple English.\n"
-        "Valid session_type values: 'Endurance', 'Power Endurance', 'Strength'.\n"
-        f"Valid drill_type IDs by session_type: {json.dumps(valid_drills)}.\n\n"
-        f"Athlete request / context note: {athlete_note or 'Optimize upcoming weeks based on recent Feeling Strong scores, Pump, RPE, and the active training goal.'}\n\n"
-        "Return ONLY valid JSON with this exact structure:\n"
-        "{\n"
-        '  "insights_markdown": "## Summary...\\n- Bullet 1...",\n'
-        '  "proposed_weeks": [\n'
-        "    {\n"
-        '      "week_code": "wk_next",\n'
-        '      "phase_label": "...",\n'
-        '      "is_deload": 0,\n'
-        '      "week_notes": "...",\n'
-        '      "sessions": [\n'
-        "        {\n"
-        '          "id": "prog-wk_next-tuesday",\n'
-        '          "weekday": "Tuesday",\n'
-        '          "iso_weekday": 2,\n'
-        '          "date": "YYYY-MM-DD",\n'
-        '          "is_deload": 0,\n'
-        '          "session_type": "Endurance",\n'
-        '          "drill_type": "arc",\n'
-        '          "rope_mode": "Auto-Belay",\n'
-        '          "prescription_summary": "...",\n'
-        '          "stop_rule": "...",\n'
-        '          "technique_cue": "Steady Breathing & Pace",\n'
-        '          "include_finger": 1,\n'
-        '          "finger_prescription": "Pickup Block 3x4 @ 25.0kg (10mm Half Crimp)",\n'
-        '          "finger_sets": 3,\n'
-        '          "finger_reps": 4,\n'
-        '          "finger_weight_kg": 25.0\n'
-        "        }\n"
-        "      ]\n"
-        "    }\n"
-        "  ]\n"
-        "}\n\n"
-        f"{context_pack}"
-    )
+    weekly = compute_weekly_summary_and_plan(conn)
+    context_pack = build_coach_context_pack(conn, compact=True)
+    prompt = _build_adaptation_prompt(context_pack, weekly["current_week_code"], athlete_note)
 
     rc, stdout, stderr = await _run_cmd(
-        [status["agy_path"], "-p", prompt, "--model", cli_model, "--effort", effort, "--output-format", "json"],
-        timeout=180.0,
+        [
+            status["agy_path"],
+            "-p",
+            prompt,
+            "--model",
+            cli_model,
+            "--output-format",
+            "json",
+            "--disable-slash-commands",
+        ],
+        timeout=DEFAULT_CLI_TIMEOUT_SEC,
     )
     if rc != 0:
-        raise RuntimeError(f"Program adaptation failed ({model_cfg['label']}): {(stderr or stdout)[:400]}")
+        raise RuntimeError(_format_cli_error(model_cfg["label"], cli_model, stderr or stdout, rc))
 
-    raw = stdout.strip()
-    try:
-        outer = json.loads(raw)
-        if isinstance(outer, dict):
-            for k in ("response", "text", "content", "output", "result"):
-                if isinstance(outer.get(k), str):
-                    raw = outer[k].strip()
-                    break
-    except json.JSONDecodeError:
-        pass
-
-    m = re.search(r"\{[\s\S]*\}", raw)
-    if not m:
-        raise RuntimeError("Model response did not contain a valid JSON adaptation payload.")
-    data = json.loads(m.group(0))
+    data = _parse_adaptation_json(stdout)
     return {
         "model_used": f"{model_cfg['label']} ({cli_model})",
         "used_llm": True,
         "insights_markdown": data.get("insights_markdown", ""),
         "proposed_weeks": data.get("proposed_weeks", []),
     }
+
+
+async def stream_program_adaptation_sse(
+    db_path: Path,
+    model_key: str = "carbon_high",
+    athlete_note: str = "",
+    use_rule_fallback: bool = True,
+) -> AsyncIterator[str]:
+    if model_key not in MODEL_OPTIONS:
+        model_key = "carbon_high"
+
+    try:
+        with db_session(db_path) as conn:
+            status = await get_agy_status(conn)
+            if not status["agy_found"] or not status["authenticated"]:
+                if use_rule_fallback:
+                    preview = generate_rule_based_adaptation_preview(conn, athlete_note=athlete_note)
+                    yield _sse({"type": "done", "payload": preview})
+                    return
+                yield _sse({"type": "error", "message": status["message"]})
+                return
+
+            model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS[model_key])
+            cli_model = model_cfg["cli_model"]
+            weekly = compute_weekly_summary_and_plan(conn)
+            context_pack = build_coach_context_pack(conn, compact=True)
+            cur_wk = weekly["current_week_code"]
+
+        yield _sse({
+            "type": "stage",
+            "stage": "preparing",
+            "message": f"Prepared compact training context ({len(context_pack.splitlines())} lines) for {cur_wk}...",
+            "elapsed_sec": 0.1,
+        })
+
+        prompt = _build_adaptation_prompt(context_pack, cur_wk, athlete_note)
+        final_item: dict[str, Any] | None = None
+        async for ev in _stream_agy_prompt(status["agy_path"], cli_model, model_cfg["label"], prompt):
+            if ev["type"] == "_final":
+                final_item = ev
+            else:
+                yield _sse(ev)
+
+        if not final_item:
+            raise RuntimeError("Adaptation stream ended unexpectedly without a final payload.")
+
+        data = _parse_adaptation_json(final_item["text"])
+        yield _sse({
+            "type": "done",
+            "payload": {
+                "model_used": f"{model_cfg['label']} ({cli_model})",
+                "used_llm": True,
+                "insights_markdown": data.get("insights_markdown", ""),
+                "proposed_weeks": data.get("proposed_weeks", []),
+                "duration_sec": final_item["elapsed_sec"],
+            },
+        })
+    except Exception as exc:
+        yield _sse({"type": "error", "message": str(exc)})
 
 
 def apply_program_adaptation(

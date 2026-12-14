@@ -9,10 +9,8 @@ if [ ! -d ".venv" ]; then
   exit 1
 fi
 
-if [ ! -d "frontend/dist" ]; then
-  echo "Building frontend dashboard..."
-  npm --prefix frontend run build
-fi
+echo "Building latest frontend dashboard..."
+npm --prefix frontend run build
 
 echo "Starting Climbing & Finger Coach at http://127.0.0.1:8000"
 PYTHONPATH="$ROOT_DIR/backend" "$ROOT_DIR/.venv/bin/uvicorn" app.main:app --host 127.0.0.1 --port 8000

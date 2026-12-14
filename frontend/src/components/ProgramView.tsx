@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   Calendar,
@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Save,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -25,6 +26,7 @@ import type {
   ProgramPayload,
   ProgramSession,
   SessionPillar,
+  StreamProgressState,
 } from '../types';
 
 interface ProgramViewProps {
@@ -37,10 +39,13 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
   const [adaptNote, setAdaptNote] = useState<string>('');
   const [adapting, setAdapting] = useState(false);
+  const [adaptProgress, setAdaptProgress] = useState<StreamProgressState | null>(null);
+  const [elapsedTick, setElapsedTick] = useState(0);
   const [preview, setPreview] = useState<AdaptPreview | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showPrinciples, setShowPrinciples] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   // Inline editing state
   const [editingSession, setEditingSession] = useState<ProgramSession | null>(null);
@@ -58,24 +63,77 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
 
   useEffect(() => {
     loadProgram();
+    return () => abortRef.current?.abort();
   }, []);
 
+  useEffect(() => {
+    if (!adapting) {
+      setElapsedTick(0);
+      return;
+    }
+    const id = window.setInterval(() => setElapsedTick((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [adapting]);
+
   const handleAdapt = async () => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
     setAdapting(true);
     setError(null);
     setMessage(null);
+    setElapsedTick(0);
+    setAdaptProgress({
+      stage: 'preparing',
+      message: 'Preparing compact training context...',
+      elapsed_sec: 0,
+      chars_received: 0,
+      streamed_text: '',
+    });
+
     try {
-      const res = await api.adaptProgram({
-        model: selectedModel,
-        note: adaptNote,
-        use_rule_fallback: true,
-      });
+      const res = await api.adaptProgramStream(
+        {
+          model: selectedModel,
+          note: adaptNote,
+          use_rule_fallback: true,
+        },
+        (ev) => {
+          setAdaptProgress((prev) => {
+            const base: StreamProgressState = prev ?? {
+              stage: 'preparing',
+              message: 'Connecting...',
+              elapsed_sec: 0,
+              chars_received: 0,
+              streamed_text: '',
+            };
+            return {
+              stage: ev.stage || base.stage,
+              message: ev.message || base.message,
+              elapsed_sec: ev.elapsed_sec ?? base.elapsed_sec,
+              chars_received: ev.chars_received ?? base.chars_received,
+              streamed_text: ev.delta ? base.streamed_text + ev.delta : base.streamed_text,
+            };
+          });
+        },
+        ctrl.signal
+      );
       setPreview(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof Error && e.name === 'AbortError') {
+        setMessage('Program adaptation cancelled.');
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
+      abortRef.current = null;
       setAdapting(false);
     }
+  };
+
+  const handleCancelAdapt = () => {
+    abortRef.current?.abort();
   };
 
   const handleApplyAdaptation = async () => {
@@ -228,20 +286,25 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
           )}
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          {(coachStatus?.models || []).map((m) => (
-            <button
-              key={m.id}
-              onClick={() => setSelectedModel(m.id)}
-              className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                selectedModel === m.id
-                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
-                  : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap gap-2">
+            {(coachStatus?.models || []).map((m) => (
+              <button
+                key={m.id}
+                onClick={() => setSelectedModel(m.id)}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                  selectedModel === m.id
+                    ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            Speed guide: Neon & Carbon (Medium) typically take ~20–60s · Carbon (High) thinks deeper (~2–3.5 min).
+          </div>
         </div>
 
         <div className="flex flex-col gap-2 sm:flex-row">
@@ -252,15 +315,82 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
             placeholder="Optional coaching guidance (e.g. 'Keep Thursday Power Endurance on Top Rope this week' or 'Make next week a De-load')..."
             className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-xs text-white placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
           />
+          {adapting && (
+            <button
+              onClick={handleCancelAdapt}
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Cancel
+            </button>
+          )}
           <button
             onClick={handleAdapt}
             disabled={adapting}
             className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
           >
             {adapting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {adapting ? 'Adapting...' : 'Analyze & Propose Adaptation'}
+            {adapting
+              ? `Adapting (${Math.max(elapsedTick, Math.floor(adaptProgress?.elapsed_sec || 0))}s)...`
+              : 'Analyze & Propose Adaptation'}
           </button>
         </div>
+
+        {adapting && adaptProgress && (
+          <div className="rounded-2xl border border-emerald-500/35 bg-slate-950/90 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{adaptProgress.message}</span>
+              </div>
+              <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
+                <span>{Math.max(elapsedTick, Math.floor(adaptProgress.elapsed_sec))}s elapsed</span>
+                {adaptProgress.chars_received > 0 && (
+                  <span className="text-cyan-300">{adaptProgress.chars_received.toLocaleString()} chars generated</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {[
+                { id: 'preparing', label: '1. Context Pack' },
+                { id: 'thinking', label: '2. Deep Thinking' },
+                { id: 'streaming', label: '3. Streaming Plan JSON' },
+              ].map((st) => {
+                const order = { preparing: 0, launching: 0, thinking: 1, streaming: 2 };
+                const curRank = order[adaptProgress.stage];
+                const stepRank = order[st.id as keyof typeof order];
+                const done = curRank > stepRank;
+                const active = curRank === stepRank;
+                return (
+                  <span
+                    key={st.id}
+                    className={`rounded-lg px-2.5 py-1 font-medium ${
+                      active
+                        ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : done
+                        ? 'bg-slate-800 text-slate-200'
+                        : 'bg-slate-900 text-slate-500'
+                    }`}
+                  >
+                    {done ? '✓ ' : ''}
+                    {st.label}
+                  </span>
+                );
+              })}
+            </div>
+
+            {adaptProgress.streamed_text ? (
+              <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-300">
+                {adaptProgress.streamed_text.slice(-450)}
+              </pre>
+            ) : (
+              <div className="animate-pulse rounded-xl border border-slate-800 bg-slate-900/50 p-2.5 text-[11px] text-slate-400">
+                Waiting for first token from model (reasoning through upcoming weeks)...
+              </div>
+            )}
+          </div>
+        )}
 
         {message && (
           <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-xs text-emerald-300">

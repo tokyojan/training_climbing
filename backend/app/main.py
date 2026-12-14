@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -22,6 +22,8 @@ from app.ai_coach import (
     propose_program_adaptation,
     run_coach_query,
     spawn_agy_login,
+    stream_coach_query_sse,
+    stream_program_adaptation_sse,
     undo_last_program_revision,
 )
 from app.analytics import (
@@ -328,6 +330,20 @@ async def api_adapt_program(req: ProgramAdaptRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@app.post("/api/program/adapt/stream")
+async def api_adapt_program_stream(req: ProgramAdaptRequest) -> StreamingResponse:
+    return StreamingResponse(
+        stream_program_adaptation_sse(
+            DEFAULT_DB_PATH,
+            model_key=req.model,
+            athlete_note=req.note,
+            use_rule_fallback=req.use_rule_fallback,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.post("/api/program/apply")
 def api_apply_program(req: ProgramApplyRequest) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
@@ -412,6 +428,15 @@ async def api_coach_ask(req: CoachAskRequest) -> dict[str, Any]:
             return await run_coach_query(conn, req.model, req.mode, req.question)
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/coach/ask/stream")
+async def api_coach_ask_stream(req: CoachAskRequest) -> StreamingResponse:
+    return StreamingResponse(
+        stream_coach_query_sse(DEFAULT_DB_PATH, req.model, req.mode, req.question),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/coach/memory")

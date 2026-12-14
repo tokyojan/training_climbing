@@ -169,7 +169,17 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         st = r_status.json()
         assert st["agy_found"] is True
         assert any(m["cli_model"] == "gemini-4-carbon-high" for m in st["models"])
+        assert any(m["cli_model"] == "gemini-4-carbon-medium" for m in st["models"])
         assert any(m["cli_model"] == "claude-opus-5-5-high" for m in st["models"])
+
+        # Verify SSE streaming endpoint emits valid data frames (using rule fallback when sandboxed)
+        r_stream = client.post(
+            "/api/program/adapt/stream",
+            json={"model": "carbon_high", "note": "", "use_rule_fallback": True},
+        )
+        assert r_stream.status_code == 200
+        assert "text/event-stream" in r_stream.headers.get("content-type", "")
+        assert "data:" in r_stream.text
 
         assert DEFAULT_DB_PATH.exists()
 

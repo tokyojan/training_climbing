@@ -31,6 +31,91 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface SseProgressEvent {
+  type: string;
+  stage?: 'preparing' | 'launching' | 'thinking' | 'streaming';
+  message?: string;
+  delta?: string;
+  elapsed_sec?: number;
+  chars_received?: number;
+  payload?: unknown;
+}
+
+async function streamRequest<TPayload>(
+  url: string,
+  body: unknown,
+  onProgress: (ev: SseProgressEvent) => void,
+  signal?: AbortSignal
+): Promise<TPayload> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const errBody = await res.json();
+      detail = errBody.detail || JSON.stringify(errBody);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
+
+  if (!res.body) {
+    throw new Error('Streaming response body unavailable.');
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalPayload: TPayload | undefined;
+
+  const processFrame = (frame: string) => {
+    for (const rawLine of frame.split('\n')) {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) continue;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr) continue;
+      const ev = JSON.parse(jsonStr) as SseProgressEvent;
+      if (ev.type === 'error') {
+        throw new Error(ev.message || 'AI Coach stream failed.');
+      }
+      if (ev.type === 'done') {
+        finalPayload = ev.payload as TPayload;
+      } else {
+        onProgress(ev);
+      }
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    const frames = buffer.split('\n\n');
+    buffer = frames.pop() ?? '';
+    for (const frame of frames) {
+      if (frame.trim()) processFrame(frame);
+    }
+  }
+
+  buffer += decoder.decode().replace(/\r\n/g, '\n');
+  if (buffer.trim()) {
+    for (const frame of buffer.split('\n\n')) {
+      if (frame.trim()) processFrame(frame);
+    }
+  }
+
+  if (finalPayload === undefined) {
+    throw new Error('Stream ended before receiving final result.');
+  }
+  return finalPayload;
+}
+
 export const api = {
   getDashboard: () => requestJson<DashboardPayload>('/api/dashboard'),
 
@@ -105,6 +190,18 @@ export const api = {
       body: JSON.stringify({ use_rule_fallback: true, ...payload }),
     }),
 
+  adaptProgramStream: (
+    payload: { model: string; note: string; use_rule_fallback?: boolean },
+    onProgress: (ev: SseProgressEvent) => void,
+    signal?: AbortSignal
+  ) =>
+    streamRequest<AdaptPreview>(
+      '/api/program/adapt/stream',
+      { use_rule_fallback: true, ...payload },
+      onProgress,
+      signal
+    ),
+
   applyProgramAdaptation: (payload: {
     proposed_weeks: ProgramWeek[];
     summary: string;
@@ -153,6 +250,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  askCoachStream: (
+    payload: { model: string; mode: string; question: string },
+    onProgress: (ev: SseProgressEvent) => void,
+    signal?: AbortSignal
+  ) => streamRequest<CoachConversation>('/api/coach/ask/stream', payload, onProgress, signal),
 
   getMemory: () => requestJson<{ memories: CoachMemoryItem[] }>('/api/coach/memory'),
   addMemory: (category: string, content: string) =>

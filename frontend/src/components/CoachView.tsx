@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   Brain,
@@ -11,10 +11,11 @@ import {
   Plus,
   Send,
   ShieldCheck,
+  Square,
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CoachConversation, CoachMemoryItem, CoachStatus } from '../types';
+import type { CoachConversation, CoachMemoryItem, CoachStatus, StreamProgressState } from '../types';
 
 export const CoachView: React.FC = () => {
   const [status, setStatus] = useState<CoachStatus | null>(null);
@@ -22,8 +23,11 @@ export const CoachView: React.FC = () => {
   const [selectedMode, setSelectedMode] = useState<string>('weekly_review');
   const [question, setQuestion] = useState<string>('');
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<StreamProgressState | null>(null);
+  const [elapsedTick, setElapsedTick] = useState(0);
   const [loginMessage, setLoginMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [history, setHistory] = useState<CoachConversation[]>([]);
   const [activeConv, setActiveConv] = useState<CoachConversation | null>(null);
@@ -54,7 +58,17 @@ export const CoachView: React.FC = () => {
 
   useEffect(() => {
     loadAll();
+    return () => abortRef.current?.abort();
   }, []);
+
+  useEffect(() => {
+    if (!loading) {
+      setElapsedTick(0);
+      return;
+    }
+    const id = window.setInterval(() => setElapsedTick((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [loading]);
 
   // Poll status automatically while waiting for Google sign-in
   useEffect(() => {
@@ -96,22 +110,65 @@ export const CoachView: React.FC = () => {
   };
 
   const handleRunCoach = async () => {
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+
     setLoading(true);
     setError(null);
+    setElapsedTick(0);
+    setProgress({
+      stage: 'preparing',
+      message: 'Building Athlete Context Pack...',
+      elapsed_sec: 0,
+      chars_received: 0,
+      streamed_text: '',
+    });
+
     try {
-      const conv = await api.askCoach({
-        model: selectedModel,
-        mode: selectedMode,
-        question,
-      });
+      const conv = await api.askCoachStream(
+        {
+          model: selectedModel,
+          mode: selectedMode,
+          question,
+        },
+        (ev) => {
+          setProgress((prev) => {
+            const base: StreamProgressState = prev ?? {
+              stage: 'preparing',
+              message: 'Connecting...',
+              elapsed_sec: 0,
+              chars_received: 0,
+              streamed_text: '',
+            };
+            return {
+              stage: ev.stage || base.stage,
+              message: ev.message || base.message,
+              elapsed_sec: ev.elapsed_sec ?? base.elapsed_sec,
+              chars_received: ev.chars_received ?? base.chars_received,
+              streamed_text: ev.delta ? base.streamed_text + ev.delta : base.streamed_text,
+            };
+          });
+        },
+        ctrl.signal
+      );
       setActiveConv(conv);
       setHistory((prev) => [conv, ...prev]);
       setQuestion('');
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof Error && e.name === 'AbortError') {
+        setError('Analysis cancelled.');
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
+      abortRef.current = null;
       setLoading(false);
     }
+  };
+
+  const handleCancelCoach = () => {
+    abortRef.current?.abort();
   };
 
   const handleAddMemory = async () => {
@@ -185,6 +242,19 @@ export const CoachView: React.FC = () => {
               {loginMessage}
             </div>
           )}
+
+          {status?.quota_lines && status.quota_lines.length > 0 && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {status.quota_lines.map((ql, idx) => (
+                <span
+                  key={idx}
+                  className="rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1 text-[11px] text-slate-300"
+                >
+                  {ql}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* Model Selector & Modes */}
@@ -193,7 +263,7 @@ export const CoachView: React.FC = () => {
             <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
               1. Choose Your Subscription Model
             </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               {(status?.models || []).map((m) => (
                 <button
                   key={m.id}
@@ -248,18 +318,29 @@ export const CoachView: React.FC = () => {
               placeholder="Optional: ask any coaching question across Endurance, Power Endurance, Strength, Sleep, or Finger %BW..."
               className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
             />
-            <div className="mt-3 flex items-center justify-between">
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-slate-400">
                 Includes Feeling Strong (1–5), Sleep Score, 3 Pillars, %BW, and your Program.
               </span>
-              <button
-                onClick={handleRunCoach}
-                disabled={loading}
-                className="flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
-              >
-                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                {loading ? 'Analyzing...' : 'Run AI Coach'}
-              </button>
+              <div className="flex items-center gap-2">
+                {loading && (
+                  <button
+                    onClick={handleCancelCoach}
+                    className="flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Cancel
+                  </button>
+                )}
+                <button
+                  onClick={handleRunCoach}
+                  disabled={loading}
+                  className="flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                  {loading ? `Running (${Math.max(elapsedTick, Math.floor(progress?.elapsed_sec || 0))}s)...` : 'Run AI Coach'}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -285,7 +366,63 @@ export const CoachView: React.FC = () => {
           </div>
         )}
 
-        {activeConv && (
+        {loading && progress && (
+          <div className="rounded-2xl border border-emerald-500/35 bg-[#111827] p-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                <span>{progress.message}</span>
+              </div>
+              <div className="flex items-center gap-3 text-xs font-mono text-slate-400">
+                <span>{Math.max(elapsedTick, Math.floor(progress.elapsed_sec))}s elapsed</span>
+                {progress.chars_received > 0 && (
+                  <span className="text-cyan-300">{progress.chars_received.toLocaleString()} chars</span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 text-[11px]">
+              {[
+                { id: 'preparing', label: '1. Context Sent' },
+                { id: 'thinking', label: '2. Model Thinking' },
+                { id: 'streaming', label: '3. Writing Report' },
+              ].map((st) => {
+                const order = { preparing: 0, launching: 0, thinking: 1, streaming: 2 };
+                const curRank = order[progress.stage];
+                const stepRank = order[st.id as keyof typeof order];
+                const done = curRank > stepRank;
+                const active = curRank === stepRank;
+                return (
+                  <span
+                    key={st.id}
+                    className={`rounded-lg px-2.5 py-1 font-medium ${
+                      active
+                        ? 'border border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : done
+                        ? 'bg-slate-800 text-slate-200'
+                        : 'bg-slate-900 text-slate-500'
+                    }`}
+                  >
+                    {done ? '✓ ' : ''}
+                    {st.label}
+                  </span>
+                );
+              })}
+            </div>
+
+            {progress.streamed_text ? (
+              <div className="prose prose-invert max-w-none whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-200">
+                {progress.streamed_text}
+              </div>
+            ) : (
+              <div className="animate-pulse rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
+                Model is thinking through your training logs, Feeling Strong scores & Watch baselines...
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeConv && !loading && (
           <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">

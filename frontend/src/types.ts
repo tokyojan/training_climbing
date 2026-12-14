@@ -303,10 +303,19 @@ export interface CoachStatus {
   authenticated: boolean;
   auth_detail?: string;
   available_models_raw: string;
+  quota_lines?: string[];
   models: CoachModelOption[];
   modes: CoachModeOption[];
   setup_commands?: string[];
   message: string;
+}
+
+export interface StreamProgressState {
+  stage: 'preparing' | 'launching' | 'thinking' | 'streaming';
+  message: string;
+  elapsed_sec: number;
+  chars_received: number;
+  streamed_text: string;
 }
 
 export interface CoachConversation {
