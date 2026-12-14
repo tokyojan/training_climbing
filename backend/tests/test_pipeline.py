@@ -1,0 +1,233 @@
+"""End-to-end verification tests for v3: Sleep Score, 60d baselines, full health history, plain-English guides, & agy CLI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.ai_coach import (
+    apply_program_adaptation,
+    build_coach_context_pack,
+    find_agy_binary,
+    propose_program_adaptation,
+    undo_last_program_revision,
+)
+from app.analytics import compute_health_readiness_series, enrich_finger_sessions, get_dashboard_payload
+from app.db import DEFAULT_DB_PATH, PROJECT_ROOT, db_session, init_db, upsert_climbing_sessions, upsert_finger_sessions
+from app.main import app
+from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
+from app.sync_service import sync_all_sources
+
+
+def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
+    test_db = tmp_path / "test_coach_v3.db"
+    init_db(test_db)
+
+    with db_session(test_db) as conn:
+        res = sync_all_sources(conn, project_root=PROJECT_ROOT, inbox_dir=tmp_path / "empty_inbox")
+        assert res["errors"] == []
+        assert res["files_processed"] == 3
+
+        # 1. Verify full multi-year Apple Watch backfill for 1Y / Max charts + Sleep Score
+        health = compute_health_readiness_series(conn, limit=None)
+        assert len(health["series"]) >= 300, f"Expected >=300 health days for 1Y/Max, got {len(health['series'])}"
+        assert health["latest"]["sleep_score"] is not None
+        assert 10 <= health["latest"]["sleep_score"] <= 100
+        assert health["baselines"]["hrv_60d_avg_ms"] > 0
+        assert health["baselines"]["rhr_60d_avg_bpm"] > 0
+
+        # 2. Verify climbing, finger, program_weeks, program_sessions
+        climbing_cnt = conn.execute("SELECT COUNT(*) FROM climbing_sessions").fetchone()[0]
+        finger_cnt = conn.execute("SELECT COUNT(*) FROM finger_sessions").fetchone()[0]
+        prog_wk_cnt = conn.execute("SELECT COUNT(*) FROM program_weeks").fetchone()[0]
+        prog_sess_cnt = conn.execute("SELECT COUNT(*) FROM program_sessions").fetchone()[0]
+        assert climbing_cnt >= 35
+        assert finger_cnt >= 35
+        assert prog_wk_cnt >= 15
+        assert prog_sess_cnt >= 45
+
+        # 3. Verify finger %BW
+        finger = enrich_finger_sessions(conn)
+        loaded = [f for f in finger if f["weight_kg"] is not None and f["weight_kg"] > 0]
+        assert loaded and all(f["pct_bw"] is not None for f in loaded)
+
+        # 4. Verify Context Pack has Sleep Score, Feeling Strong & zero pain/tendon alerts
+        dash = get_dashboard_payload(conn)
+        assert len(dash["health"]["series"]) >= 300
+        for alert in dash["alerts"]:
+            assert "tendon" not in alert["title"].lower()
+            assert "pain" not in alert["title"].lower()
+
+        ctx = build_coach_context_pack(conn)
+        assert "SleepScore=" in ctx
+        assert "Feeling Strong Scale" in ctx
+        assert "Tendon L:" not in ctx
+
+        # 5. Verify PWA v3 JSON with sleep_ok, wall_angle, session_ending, feeling_strong
+        pwa_sample = {
+            "exported_at": "2026-12-15T20:00:00Z",
+            "entries": [
+                {
+                    "id": "v3-finger-001",
+                    "type": "finger",
+                    "date": "2026-12-15",
+                    "protocol_type": "pickup_block",
+                    "grip_type": "half crimp",
+                    "edge_mm": 10,
+                    "sets": 3,
+                    "reps": 4,
+                    "weight_kg": 25.0,
+                    "hold_sec": 3,
+                    "rest_sec": 180,
+                    "rir_left": 1,
+                    "rir_right": 1,
+                    "feeling_strong": 4,
+                    "sleep_ok": True,
+                    "watch_sleep_score": 84,
+                    "is_deload": False,
+                    "warmup_ok": True,
+                    "adherence_status": "planned",
+                    "completed": True,
+                    "notes": "V3 finger check",
+                },
+                {
+                    "id": "v3-climb-001",
+                    "type": "climbing",
+                    "date": "2026-12-15",
+                    "session_type": "Power Endurance",
+                    "drill_type": "double_laps",
+                    "rope_mode": "Lead",
+                    "wall_angle": "Overhang (10–30°)",
+                    "session_ending": "Stopped while sharp",
+                    "duration_min": 80,
+                    "rpe": 8,
+                    "peak_pump": 7,
+                    "feeling_strong": 4,
+                    "sleep_ok": False,
+                    "watch_sleep_score": 68,
+                    "is_deload": False,
+                    "warmup_ok": True,
+                    "technique_cue": "Find the Rest / Relax Arms",
+                    "sets_count": 3,
+                    "rest_min": 9,
+                    "adherence_status": "modified",
+                    "deviation_reason": "Felt strong — pushed harder",
+                    "grades_summary": "5.11a, 5.11b",
+                    "notes": "Swapped ARC for Lead doubles",
+                },
+            ],
+        }
+        f_rows, c_rows = parse_pwa_payload(pwa_sample)
+        upsert_finger_sessions(conn, f_rows)
+        upsert_climbing_sessions(conn, c_rows)
+        mark_matching_program_sessions(conn, pwa_sample["entries"])
+
+        saved_c = conn.execute(
+            "SELECT session_type, drill_type, rope_mode, wall_angle, session_ending, sleep_ok, watch_sleep_score, feeling_strong FROM climbing_sessions WHERE external_id = 'pwa-v3-climb-001'"
+        ).fetchone()
+        assert saved_c["wall_angle"] == "Overhang (10–30°)"
+        assert saved_c["session_ending"] == "Stopped while sharp"
+        assert saved_c["sleep_ok"] == 0
+        assert saved_c["watch_sleep_score"] == 68
+        assert saved_c["feeling_strong"] == 4
+
+        ps_tue = conn.execute("SELECT status FROM program_sessions WHERE date = '2026-12-15'").fetchone()
+        assert ps_tue is not None and ps_tue["status"] == "modified"
+
+        # 6. Verify Program Adaptation preview -> apply -> undo
+        preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
+        assert preview["proposed_weeks"]
+        applied = apply_program_adaptation(conn, preview["proposed_weeks"], "Test adapt", preview["model_used"])
+        assert applied["weeks_updated"] >= 1
+        undone = undo_last_program_revision(conn)
+        assert undone["restored"] is True
+
+
+def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
+    assert find_agy_binary() is not None, "Expected installed agy binary to be found"
+
+    with TestClient(app) as client:
+        r_cat = client.get("/api/catalog")
+        assert r_cat.status_code == 200
+        cat = r_cat.json()
+        cat_str = json.dumps(cat).lower()
+        assert "bout" not in cat_str, "Plain-English catalog should not use 'bout'"
+        assert len(cat["finger_exercises"]) >= 8
+        for stype in ("Endurance", "Power Endurance", "Strength"):
+            for item in cat["methods_by_type"][stype]:
+                assert "details" in item and len(item["details"]["stepByStep"]) >= 2
+
+        r_trends = client.get("/api/health/trends")
+        assert r_trends.status_code == 200
+        assert len(r_trends.json()["series"]) >= 300
+
+        r_status = client.get("/api/coach/status")
+        assert r_status.status_code == 200
+        st = r_status.json()
+        assert st["agy_found"] is True
+        assert any(m["cli_model"] == "gemini-4-carbon-high" for m in st["models"])
+        assert any(m["cli_model"] == "claude-opus-5-5-high" for m in st["models"])
+
+        assert DEFAULT_DB_PATH.exists()
+
+
+def test_privacy_and_security_hardening() -> None:
+    import re
+
+    with TestClient(app) as client:
+        # Strict CORS: reject untrusted browser origins while allowing localhost
+        r_bad = client.options(
+            "/api/healthcheck",
+            headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
+        )
+        assert r_bad.headers.get("access-control-allow-origin") not in ("*", "https://evil.example.com")
+
+        r_good = client.options(
+            "/api/healthcheck",
+            headers={"Origin": "http://127.0.0.1:8000", "Access-Control-Request-Method": "GET"},
+        )
+        assert r_good.headers.get("access-control-allow-origin") == "http://127.0.0.1:8000"
+
+        # Relative inbox path instead of exposing /Users/<name>
+        r_set = client.get("/api/settings")
+        assert r_set.status_code == 200
+        assert r_set.json()["inbox_dir"] == "data/inbox"
+        assert "/Users/" not in r_set.json()["inbox_dir"]
+
+    # Privacy scan across tracked source files and compiled docs bundle
+    blocked_parts = [
+        "an" + "drea",
+        "de" + "gasperi",
+        "gma" + "il",
+        "thai" + "land",
+        "ken" + "ting",
+        "long " + "dong",
+        "long" + "dong",
+        r"74\.7",
+        "xia" + "omi",
+        "hör" + "st",
+        "climbing " + "bible",
+    ]
+    blocked_re = re.compile("|".join(blocked_parts), re.IGNORECASE)
+    roots = [
+        PROJECT_ROOT / "backend",
+        PROJECT_ROOT / "frontend" / "src",
+        PROJECT_ROOT / "docs",
+        PROJECT_ROOT / "README.md",
+        PROJECT_ROOT / "start.sh",
+    ]
+    hits: list[str] = []
+    for root in roots:
+        paths = [root] if root.is_file() else list(root.rglob("*"))
+        for p in paths:
+            if not p.is_file() or "__pycache__" in p.parts:
+                continue
+            if p.suffix.lower() in (".pyc", ".png", ".svg", ".ico"):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            if blocked_re.search(txt):
+                hits.append(str(p.relative_to(PROJECT_ROOT)))
+    assert hits == [], f"Privacy/book strings found in: {hits}"

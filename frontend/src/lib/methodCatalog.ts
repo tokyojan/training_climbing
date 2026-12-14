@@ -1,0 +1,864 @@
+import type { ProgramSession, ProgramWeek, SessionPillar } from '../types';
+
+export interface ExerciseDetails {
+  summary: string;
+  whatItTrains: string;
+  howToPickLoadOrGrade: string;
+  stepByStep: string[];
+  whenToStop: string;
+  howToProgress: string;
+  commonMistakes: string[];
+}
+
+export interface MethodDefinition {
+  id: string;
+  label: string;
+  source: string;
+  doseHint: string;
+  stopRule: string;
+  ropeModes: string[];
+  showArcSets?: boolean;
+  showCircuitHold?: boolean;
+  showSetsRest?: boolean;
+  defaultSets?: number;
+  defaultRestMin?: number;
+  details: ExerciseDetails;
+}
+
+export interface FingerExerciseDefinition {
+  id: string;
+  label: string;
+  source: string;
+  doseHint: string;
+  details: ExerciseDetails;
+}
+
+export const CLIMBING_METHODS_BY_TYPE: Record<SessionPillar, MethodDefinition[]> = {
+  Endurance: [
+    {
+      id: 'arc',
+      label: 'ARC (Continuous Easy Climbing)',
+      source: 'Aerobic Base Protocol',
+      doseHint: '2 sets of 20–25 min easy climbing (RPE 4–6, Pump ≤ 3/10), rest 5–10 min between sets.',
+      stopRule: 'Step to easier holds or stop if pump goes above 3–4/10.',
+      ropeModes: ['Auto-Belay', 'Spray Wall', 'Top Rope', 'Lead', 'Traverse'],
+      showArcSets: true,
+      details: {
+        summary: 'Long, continuous easy climbing that builds blood flow and recovery inside your forearms without getting pumped.',
+        whatItTrains: 'Aerobic forearm recovery so you can shake out and recover faster on long sport routes.',
+        howToPickLoadOrGrade: 'Pick easy terrain (5.9–5.10b or easy jugs on the spray wall) where you can breathe steadily and talk.',
+        stepByStep: [
+          'Warm up gently for 10–15 minutes first.',
+          'Climb nonstop for 20–25 minutes (downclimb or traverse if needed, keep moving).',
+          'Rest 5–10 minutes on the ground, then do Set 2.',
+        ],
+        whenToStop: 'If forearm pump reaches 4/10 or footwork gets sloppy, move to bigger holds or finish the set early.',
+        howToProgress: 'Add 2–3 minutes per set first (up to 25–30 min) before making holds or wall angle harder.',
+        commonMistakes: [
+          'Climbing too hard so it turns into a pump workout instead of relaxed aerobic climbing.',
+          'Rushing moves instead of practicing slow, quiet footwork.',
+        ],
+      },
+    },
+    {
+      id: 'endurance_circles',
+      label: 'Endurance Circles',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: '2–4 sets of 4–10 min continuous wall loops with 2–3 min rest.',
+      stopRule: 'Keep effort light; never raise hold difficulty and set length together.',
+      ropeModes: ['Spray Wall', 'Boulder', 'Traverse'],
+      showArcSets: true,
+      showSetsRest: true,
+      defaultSets: 3,
+      defaultRestMin: 3,
+      details: {
+        summary: 'Medium-length continuous wall loops that build base stamina when you prefer shorter sets than 25-min ARC.',
+        whatItTrains: 'Local forearm aerobic endurance and smooth pacing across repeating moves.',
+        howToPickLoadOrGrade: 'Pick a repeating 20–40 move loop where every move feels controlled and pump stays around 3/10.',
+        stepByStep: [
+          'Pick or mark a familiar loop on the wall.',
+          'Climb continuously for 4–10 minutes at a relaxed pace.',
+          'Rest 2–3 minutes on the ground and repeat for 2–4 sets.',
+        ],
+        whenToStop: 'Stop the set if pump rises above 4/10 or you have to rush moves.',
+        howToProgress: 'Add 1–2 minutes per set or add 1 extra set before picking smaller holds.',
+        commonMistakes: ['Turning an easy endurance loop into an all-out sprint.'],
+      },
+    },
+    {
+      id: 'continuous_endurance',
+      label: 'Continuous Climbing (>10 min)',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: '1–2 sets of 10–20 min uninterrupted easy climbing, keeping pump ≤ 3/10.',
+      stopRule: 'End the set if form fades or breathing gets heavy.',
+      ropeModes: ['Auto-Belay', 'Spray Wall', 'Top Rope', 'Traverse'],
+      showArcSets: true,
+      details: {
+        summary: 'A simpler, shorter entry into continuous aerobic climbing—ideal on busy walls or recovery days.',
+        whatItTrains: 'Forearm capillary flow, relaxed gripping, and clean footwork.',
+        howToPickLoadOrGrade: 'Stay 3–5 grades below your redpoint level so you never have to pull hard.',
+        stepByStep: [
+          'Warm up on easy routes for 10 minutes.',
+          'Climb nonstop for 10–15 minutes using unhurried, controlled movement.',
+          'Shake out on large holds while staying on the wall; rest 5 min if doing a 2nd set.',
+        ],
+        whenToStop: 'Stop if your grip starts feeling tight or pump rises above 3–4/10.',
+        howToProgress: 'Gradually build one single continuous block from 10 to 20 minutes.',
+        commonMistakes: ['Squeezing easy holds harder than needed out of habit.'],
+      },
+    },
+    {
+      id: 'threshold_intervals',
+      label: 'Threshold Wall Intervals (1:1 Rest)',
+      source: 'Threshold & Route Endurance Protocol',
+      doseHint: '4–8 sets of 3–5 min steady climbing at RPE 7–8.5, resting 3–5 min (1:1 rest).',
+      stopRule: 'Stop before hitting deep pump (≥8/10) or losing clean movement.',
+      ropeModes: ['Spray Wall', 'Auto-Belay', 'Top Rope', 'Lead'],
+      showSetsRest: true,
+      defaultSets: 6,
+      defaultRestMin: 4,
+      details: {
+        summary: 'Medium-hard climbing intervals right at the edge where your pump stays manageable.',
+        whatItTrains: 'Clearing forearm pump while still moving cleanly on sustained routes.',
+        howToPickLoadOrGrade: 'Choose terrain around 5.10c–5.11a where you reach a steady 5–6/10 pump by minute 3.',
+        stepByStep: [
+          'Climb steadily for 3–5 minutes without falling.',
+          'Rest the exact same number of minutes (3–5 min) on the ground.',
+          'Repeat for 4–8 sets.',
+        ],
+        whenToStop: 'Stop if pump reaches 8/10 before the end of a set or you slip off.',
+        howToProgress: 'Grow from 4 sets up to 6–8 sets, or add 30 seconds per set.',
+        commonMistakes: ['Climbing too hard so you fail after 90 seconds.'],
+      },
+    },
+    {
+      id: 'route_intervals',
+      label: 'Route Intervals (High Volume)',
+      source: 'Threshold & Route Endurance Protocol',
+      doseHint: 'Climb routes 2–4 grades below max with 1:1 climb-to-rest (6–12 routes/hour).',
+      stopRule: 'Step down a grade if pump goes past moderate (5/10).',
+      ropeModes: ['Lead', 'Top Rope', 'Auto-Belay', 'Outdoor Lead'],
+      showSetsRest: true,
+      defaultSets: 8,
+      defaultRestMin: 3,
+      details: {
+        summary: 'Repeating moderate routes with short equal rests to build all-day sport-climbing mileage.',
+        whatItTrains: 'Pacing, smooth clipping, and aerobic recovery between routes.',
+        howToPickLoadOrGrade: 'Pick routes 2–4 grades below your limit (5.10b–5.11a) that you can climb without falling.',
+        stepByStep: [
+          'Climb one route smoothly, focusing on relaxed breathing and clean clips.',
+          'Rest for roughly the same time it took to climb (3–5 minutes).',
+          'Repeat across 6–12 routes.',
+        ],
+        whenToStop: 'Stop or drop a grade if pump is still above 5/10 before starting the next route.',
+        howToProgress: 'Add 2 routes per session or mix in slightly steeper 5.10d/5.11a climbs.',
+        commonMistakes: ['Taking 15-minute breaks between easy routes, losing the endurance effect.'],
+      },
+    },
+    {
+      id: 'routes_3x5',
+      label: '3×5 Equal Routes',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: '3 similar moderate routes in a row × 5 sets; rest = total climbing time.',
+      stopRule: 'Keep pump light-to-moderate (4–6/10) across all sets.',
+      ropeModes: ['Lead', 'Top Rope', 'Auto-Belay'],
+      showSetsRest: true,
+      defaultSets: 5,
+      defaultRestMin: 4,
+      details: {
+        summary: 'A structured 15-route endurance block: 5 sets of 3 back-to-back moderate routes.',
+        whatItTrains: 'High-volume route stamina and consistent movement under mild fatigue.',
+        howToPickLoadOrGrade: 'Pick 3 routes you can climb smoothly without falling (e.g., 5.10b–5.10d).',
+        stepByStep: [
+          'Climb Route A, lower and immediately climb Route B and Route C.',
+          'Rest for the total time the 3 routes took.',
+          'Repeat up to 5 sets.',
+        ],
+        whenToStop: 'Stop after 3–4 sets if pump climbs past 6/10.',
+        howToProgress: 'Start with 3 sets and build to 5 sets before raising the route grade.',
+        commonMistakes: ['Picking routes too close to your redpoint grade on Set 1.'],
+      },
+    },
+    {
+      id: 'moves_300',
+      label: '300 Moves Aerobic Volume',
+      source: 'High-Volume Moves Protocol',
+      doseHint: '3 sets of 100 easy moves with 10 min rest on vertical or slightly overhanging terrain.',
+      stopRule: 'Use comfortable holds so movement stays smooth from move 1 to 100.',
+      ropeModes: ['Spray Wall', 'Traverse', 'Auto-Belay'],
+      showSetsRest: true,
+      defaultSets: 3,
+      defaultRestMin: 10,
+      details: {
+        summary: 'Count 100 easy hand moves per set for 3 sets—simple, measurable aerobic volume.',
+        whatItTrains: 'Movement efficiency, relaxed grip, and stamina over high move counts.',
+        howToPickLoadOrGrade: 'Pick large, comfortable holds on vertical or slightly overhanging terrain.',
+        stepByStep: [
+          'Climb smoothly while counting 100 hand moves (~4–6 minutes).',
+          'Step off and rest 10 minutes.',
+          'Complete 3 sets (300 moves total).',
+        ],
+        whenToStop: 'Switch to larger holds if you get pumped before move 70.',
+        howToProgress: 'Shorten rest slightly (10 min → 7 min) or choose slightly smaller holds next block.',
+        commonMistakes: ['Counting tiny hand bumps instead of full controlled moves.'],
+      },
+    },
+    {
+      id: 'easy_mileage',
+      label: 'Easy Route Mileage / Recovery Day',
+      source: '6-Pathway Coaching Framework',
+      doseHint: '4–6 comfortable single routes keeping pump ≤ 4/10; focus on rests & breathing.',
+      stopRule: 'No double laps or limit tries—finish feeling fresh.',
+      ropeModes: ['Lead', 'Top Rope', 'Outdoor Lead', 'Auto-Belay'],
+      showSetsRest: true,
+      defaultSets: 5,
+      defaultRestMin: 5,
+      details: {
+        summary: 'Controlled single routes for de-load weeks, travel re-entry, or practicing route flow without fatigue.',
+        whatItTrains: 'Technique efficiency, relaxed gripping, and active recovery.',
+        howToPickLoadOrGrade: 'Climb familiar single routes (5.10a–5.11a) well inside your comfort zone.',
+        stepByStep: [
+          'Warm up thoroughly with easy movement and mobility.',
+          'Climb 4–6 single routes with generous 5–8 min rests.',
+          'Practice finding rests and breathing calmly on every route.',
+        ],
+        whenToStop: 'End the session if pump goes above 4–5/10 or fatigue sets in.',
+        howToProgress: 'Measure success by feeling stronger and fresher in the next workout.',
+        commonMistakes: ['Turning a recovery/re-entry day into double laps or hard redpoints.'],
+      },
+    },
+  ],
+  'Power Endurance': [
+    {
+      id: 'double_laps',
+      label: 'Double Laps (Route Doubles)',
+      source: 'Route Power-Endurance Protocol',
+      doseHint: '2 back-to-back laps on a familiar route (Lead or Top Rope); 2–4 sets, 8–10 min rest.',
+      stopRule: 'Stop adding sets if movement drops or pump hits 9–10/10 early.',
+      ropeModes: ['Lead', 'Top Rope', 'Mixed Lead + TR', 'Auto-Belay'],
+      showSetsRest: true,
+      defaultSets: 3,
+      defaultRestMin: 9,
+      details: {
+        summary: 'Climb a route, lower immediately, and climb it a second time straight away to train climbing while deeply pumped.',
+        whatItTrains: 'Power endurance—staying accurate and recovering at medium/poor rests when forearms are pumped.',
+        howToPickLoadOrGrade: 'Pick a familiar route (5.10c–5.11b) where Lap 1 feels smooth (pump 4–5/10) and Lap 2 reaches 7–8/10 near the top.',
+        stepByStep: [
+          'Choose Lead or Top Rope (Top Rope lets you push safely when tired or trying harder grades).',
+          'Climb Lap 1 cleanly, lower immediately, pull the rope, and start Lap 2 within 30–60 seconds.',
+          'Rest a full 8–10 minutes on the ground before the next set (2–4 sets total).',
+        ],
+        whenToStop: 'Stop the session if you fall halfway up Lap 2 or feel clunky; never shorten the 8–10 min rest.',
+        howToProgress: 'First complete 3–4 clean sets with pump ≤ 8/10, then try a half-grade harder route or worse rests.',
+        commonMistakes: [
+          'Picking an unfamiliar route where you waste energy guessing beta instead of pacing.',
+          'Resting only 4–5 minutes instead of 8–10 minutes between sets.',
+        ],
+      },
+    },
+    {
+      id: 'routes_2x4',
+      label: 'Modified Double Laps (Hard + Easy Route)',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: '1 hard route + 1 easier recovery route back-to-back × 3–4 sets; rest 8–10 min.',
+      stopRule: 'Pick an easier 2nd route so you regain grip control instead of failing early.',
+      ropeModes: ['Mixed Lead + TR', 'Lead', 'Top Rope'],
+      showSetsRest: true,
+      defaultSets: 4,
+      defaultRestMin: 8,
+      details: {
+        summary: 'Climb a hard route (e.g., 5.11b/c on top rope or lead) followed straight away by an easy route (5.10b) to practice recovering while pumped.',
+        whatItTrains: 'Transitioning out of a crux into easier climbing and shaking out on the wall.',
+        howToPickLoadOrGrade: 'Lap 1: near-project intensity (5.11b–5.12a). Lap 2: familiar 5.10b–5.10c.',
+        stepByStep: [
+          'Climb the hard route cleanly (or work through it on Top Rope).',
+          'Lower and immediately climb the easier Lead/TR route next to it.',
+          'Rest 8–10 minutes and repeat for 3–4 sets.',
+        ],
+        whenToStop: 'Stop if you cannot finish the easier recovery lap cleanly.',
+        howToProgress: 'Increase the recovery lap grade from 5.10b to 5.10c/d before raising Lap 1.',
+        commonMistakes: ['Picking a 2nd route that is also too hard, causing instant failure.'],
+      },
+    },
+    {
+      id: 'single_laps',
+      label: 'Single Laps (Hard Route Attempts)',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: '3–4 hard single-lap attempts with full 8–12 min rests between tries.',
+      stopRule: 'Stop when attempt quality drops; focus on pacing and rests.',
+      ropeModes: ['Lead', 'Top Rope', 'Outdoor Lead'],
+      showSetsRest: true,
+      defaultSets: 4,
+      defaultRestMin: 10,
+      details: {
+        summary: 'Full-effort single laps on hard routes near your redpoint limit with generous rests.',
+        whatItTrains: 'Pacing, smooth clipping under pump, and executing hard sequences in one push.',
+        howToPickLoadOrGrade: 'Routes around 5.11b–5.12a taking 2–4 minutes that demand smart pacing.',
+        stepByStep: [
+          'Warm up on 2 easy routes first.',
+          'Give 3–4 committed single attempts, resting 8–12 minutes between tries.',
+          'Focus on breathing and shaking out at every usable hold.',
+        ],
+        whenToStop: 'Stop once your power drops or you start rushing clips.',
+        howToProgress: 'Aim for cleaner links and fewer hangs across the same routes.',
+        commonMistakes: ['Jumping back on the wall after only 4 minutes of rest.'],
+      },
+    },
+    {
+      id: 'spray_circuit',
+      label: 'Spray Wall Circuit (Redpoint Circle)',
+      source: 'Spray Wall Benchmark Protocol',
+      doseHint: '40–60 moves (benchmark circuit) for 4 sets (10–12m rest) or 4–6 sets (3–5m rest).',
+      stopRule: 'Keep full rest between sets and log the highest hold # reached.',
+      ropeModes: ['Spray Wall'],
+      showSetsRest: true,
+      showCircuitHold: true,
+      defaultSets: 4,
+      defaultRestMin: 10,
+      details: {
+        summary: 'A fixed 40–60 move benchmark circuit on the spray wall (with a mid-wall rest) to track progress hold-by-hold.',
+        whatItTrains: 'Sustained forearm power endurance and recovering on medium holds on steep walls.',
+        howToPickLoadOrGrade: 'Pick a marked circuit (e.g., Green #1–22 → Yellow rest → #23–48) taking ~3–5 minutes.',
+        stepByStep: [
+          'Climb Part 1 (15–25 moves), then take a timed 60–90s shakeout on the designated rest hold.',
+          'Climb Part 2 to completion or near-failure.',
+          'Rest 10–12 minutes (or 1:4 climb:rest) and repeat for 4 sets; record max hold # reached.',
+        ],
+        whenToStop: 'Stop early if you fail far short of Set 1 or need freshness for outdoor climbing.',
+        howToProgress: 'Track max hold # (#38 → #42 → #44 finish) before moving the mid-rest to a smaller hold.',
+        commonMistakes: ['Changing circuit holds every week so you cannot measure progress.'],
+      },
+    },
+    {
+      id: 'circuit_15_20',
+      label: '15–20 Move Power-Endurance Circuit',
+      source: 'Anaerobic Circuit Protocol',
+      doseHint: '4–6 sets of a 15–20 move hard sequence with 3–5 min rest.',
+      stopRule: 'Make a foothold easier if you fail before move 12.',
+      ropeModes: ['Spray Wall', 'Boulder'],
+      showSetsRest: true,
+      showCircuitHold: true,
+      defaultSets: 4,
+      defaultRestMin: 5,
+      details: {
+        summary: 'Short, punchy 15–20 move steep sequences simulating a sustained sport-route crux section.',
+        whatItTrains: 'Holding tension and pulling hard through 45–75 seconds of continuous climbing.',
+        howToPickLoadOrGrade: 'Set a 15–20 move sequence where moves 12–20 feel very hard (Pump 7–9/10).',
+        stepByStep: [
+          'Climb the 15–20 moves continuously.',
+          'Rest 3–5 minutes completely off the wall.',
+          'Repeat for 4–6 sets.',
+        ],
+        whenToStop: 'Stop if you fall before move 10 on two sets in a row.',
+        howToProgress: 'Add 2–4 moves to the end or swap one jug for a smaller edge.',
+        commonMistakes: ['Making the first 5 moves too hard so it becomes a boulder problem instead of a circuit.'],
+      },
+    },
+    {
+      id: 'boulder_4x4_bible',
+      label: 'Boulder 4×4 (Continuous 4 Reps per Boulder)',
+      source: 'Continuous 4×4 Protocol',
+      doseHint: '4 boulders (8–12 moves); climb each boulder 4× in a row without rest, then rest 3 min.',
+      stopRule: 'Pick boulders 2–3 V-grades below max so all 4 reps are doable.',
+      ropeModes: ['Boulder', 'Spray Wall'],
+      showSetsRest: true,
+      defaultSets: 4,
+      defaultRestMin: 3,
+      details: {
+        summary: 'Climb one familiar boulder 4 times back-to-back with zero rest between reps, rest 3 min, then move to the next boulder (4 boulders total).',
+        whatItTrains: 'High-intensity pump tolerance and keeping body tension when fatigued.',
+        howToPickLoadOrGrade: 'Pick 4 boulders around V2–V4 (well below V5–V6 max) with 8–12 clean moves.',
+        stepByStep: [
+          'Climb Boulder 1 four times in a row with no rest between reps.',
+          'Rest 3 minutes, then do Boulder 2 × 4 reps.',
+          'Complete all 4 boulders (16 total climbs).',
+        ],
+        whenToStop: 'Switch to an easier boulder immediately if you fall on Rep 2.',
+        howToProgress: 'Pick slightly steeper boulders next cycle while completing all 16 climbs.',
+        commonMistakes: ['Picking limit boulders (V5+) and failing on Rep 2.'],
+      },
+    },
+    {
+      id: 'boulder_4x4_horst',
+      label: 'Boulder 4×4 (1-Min Starts)',
+      source: 'Timed 4×4 Protocol',
+      doseHint: '4 boulders below limit; climb 4 reps starting every 60s, rest 4 min between boulders.',
+      stopRule: '1-minute starts means rest = (60s minus climb time), not 60s rest.',
+      ropeModes: ['Boulder', 'Spray Wall'],
+      showSetsRest: true,
+      defaultSets: 4,
+      defaultRestMin: 4,
+      details: {
+        summary: 'Timed 30-minute power-endurance session: 4 reps of a boulder on 1-minute clock starts, then 4 min rest before the next boulder.',
+        whatItTrains: 'Fast forearm recovery between short hard efforts.',
+        howToPickLoadOrGrade: 'Pick 4 familiar boulders 2–3 grades below max taking ~20–30 seconds each.',
+        stepByStep: [
+          'Start Rep 1 at 0:00, Rep 2 at 1:00, Rep 3 at 2:00, Rep 4 at 3:00.',
+          'Rest 4 minutes completely.',
+          'Repeat for Boulders 2, 3, and 4 (~30 min total).',
+        ],
+        whenToStop: 'Pick an easier boulder if climb time passes 40s leaving <20s rest.',
+        howToProgress: 'Complete all 16 reps cleanly before moving up one boulder grade.',
+        commonMistakes: ['Resting a full 60s after finishing instead of starting every minute on the clock.'],
+      },
+    },
+    {
+      id: 'yoyo_routes',
+      label: 'Route Yo-Yo (Lead + Downclimb + Top Rope)',
+      source: 'Aerobic & Route Endurance Protocol',
+      doseHint: 'Lead route, downclimb cleanly, then immediately top-rope a 2nd route (2–3 sets).',
+      stopRule: 'Only do with an experienced belayer and safe downclimb holds.',
+      ropeModes: ['Mixed Lead + TR', 'Lead'],
+      showSetsRest: true,
+      defaultSets: 3,
+      defaultRestMin: 10,
+      details: {
+        summary: 'High-volume route endurance combo: lead up, downclimb, then fire straight up a second route on top rope.',
+        whatItTrains: 'Downclimbing control, foot precision under fatigue, and deep stamina.',
+        howToPickLoadOrGrade: 'Choose routes 2–3 grades below max with positive holds for safe downclimbing.',
+        stepByStep: [
+          'Lead Route A to the anchors.',
+          'Downclimb smoothly to the ground while your belayer takes in slack.',
+          'Immediately climb Route B on top rope, then rest 10 minutes.',
+        ],
+        whenToStop: 'Stop downclimbing and lower normally if your feet feel shaky.',
+        howToProgress: 'Increase from 2 sets to 3 sets.',
+        commonMistakes: ['Trying to downclimb blind overhanging cruxes.'],
+      },
+    },
+    {
+      id: 'route_chunking',
+      label: 'Route Section Linking (Chunking)',
+      source: 'Redpoint Linking Protocol',
+      doseHint: 'Dial hard sections separately, rest well, then link overlapping halves (3–5 tries).',
+      stopRule: 'Focus on rest efficiency and pacing across the crux link.',
+      ropeModes: ['Lead', 'Top Rope', 'Outdoor Lead'],
+      showSetsRest: true,
+      defaultSets: 4,
+      defaultRestMin: 8,
+      details: {
+        summary: 'Break a hard sport project into 2–3 overlapping sections and link longer pieces together.',
+        whatItTrains: 'Redpoint execution—bridging rests and linking into or out of a crux.',
+        howToPickLoadOrGrade: 'Use on your current indoor or outdoor project (5.11c–5.12c).',
+        stepByStep: [
+          'Learn the beta on the crux section while fresh.',
+          'Rest 8–10 minutes, then climb from the rest *before* the crux all the way to the chains.',
+          'Next try, start even lower so your links overlap.',
+        ],
+        whenToStop: 'Stop once you start falling on moves you already know well.',
+        howToProgress: 'Link longer overlapping sections until ready for a full redpoint burn.',
+        commonMistakes: ['Taking repeated hangdog burns with only 2 minutes of rest.'],
+      },
+    },
+  ],
+  Strength: [
+    {
+      id: 'moonboard',
+      label: 'MoonBoard / Standardized Board',
+      source: 'Standardized Board Protocol',
+      doseHint: '6–10 quality tries across 2–3 hard problems (40°), resting ≥4 min between tries.',
+      stopRule: 'Stop as soon as fingers feel tired or moves lose snap—never grind to exhaustion.',
+      ropeModes: ['MoonBoard', 'Boulder'],
+      showSetsRest: true,
+      defaultSets: 8,
+      defaultRestMin: 4,
+      details: {
+        summary: 'Short, powerful sessions on the 40° MoonBoard focused on maximal finger pulling and explosive body tension.',
+        whatItTrains: 'Peak pulling power, contact strength, and hard-crux confidence for sport routes.',
+        howToPickLoadOrGrade: 'Warm up on V3/V4 benchmarks, then pick 2–3 V5–V6/V7 problems that feel hard in 1–4 moves.',
+        stepByStep: [
+          'Do a thorough 20-minute warm-up (easy wall + light pickup pulls + 2–3 V4s).',
+          'Take 3–4 focused tries per problem with a strict 4–5 minute rest timer between attempts.',
+          'Finish while movement still feels sharp (~6–10 hard tries total).',
+        ],
+        whenToStop: 'End immediately when power drops or fingers feel tired.',
+        howToProgress: 'Repeat the same benchmark problems next week—improve smoothness first before jumping grade.',
+        commonMistakes: ['Trying every 60 seconds and turning a power session into an exhaustion workout.'],
+      },
+    },
+    {
+      id: 'prepared_limit',
+      label: 'Prepared Limit Bouldering',
+      source: 'Limit Bouldering Protocol',
+      doseHint: '10 total tries across 2–3 pre-checked hard problems (3–6 moves); ≥4 min rest.',
+      stopRule: 'Stop if power drops on two tries in a row.',
+      ropeModes: ['Boulder', 'MoonBoard', 'Spray Wall'],
+      showSetsRest: true,
+      defaultSets: 10,
+      defaultRestMin: 4,
+      details: {
+        summary: 'Work 2–3 pre-selected hard boulder problems (3–6 hard moves) with full 4+ minute rests.',
+        whatItTrains: 'Peak strength and unlocking near-limit crux moves.',
+        howToPickLoadOrGrade: 'Pick V6–V7 problems around or just above your limit with clear 3–6 move cruxes.',
+        stepByStep: [
+          'Warm up carefully through V4/V5.',
+          'Commit to 2–3 problems you already previewed; give 3–5 maximal tries each.',
+          'Rest at least 4 minutes between every serious attempt.',
+        ],
+        whenToStop: 'Stop after ~10 quality tries or when you stop making progress.',
+        howToProgress: 'Link two crux moves together, then send from the start.',
+        commonMistakes: ['Trying 10 random boulders instead of focusing on 2–3 hard ones.'],
+      },
+    },
+    {
+      id: 'max_bouldering',
+      label: 'Maximum-Intensity Bouldering',
+      source: 'Max Strength Bouldering Protocol',
+      doseHint: '4–5 near-maximum problems (4–5 moves); 2–3 tries each; ≥3 min rest.',
+      stopRule: 'End session when fresh pulling power declines.',
+      ropeModes: ['Boulder', 'MoonBoard', 'Spray Wall'],
+      showSetsRest: true,
+      defaultSets: 10,
+      defaultRestMin: 4,
+      details: {
+        summary: 'Slightly more variety than limit bouldering: 4–5 hard short problems, 2–3 quality tries each.',
+        whatItTrains: 'Maximal strength, reading hard moves quickly, and high-output effort.',
+        howToPickLoadOrGrade: 'Problems at V5–V6 that take 2–3 tries to figure out or send.',
+        stepByStep: [
+          'Warm up fully on easier climbs.',
+          'Attempt 4–5 hard short problems, taking 2–3 committed tries each.',
+          'Rest 3–5 minutes between tries.',
+        ],
+        whenToStop: 'End the session before you feel worn down.',
+        howToProgress: 'Send a higher share of V6 problems within 3 tries.',
+        commonMistakes: ['Turning 2–3 quality tries into 15 tired burns on one boulder.'],
+      },
+    },
+    {
+      id: 'boulder_pyramid',
+      label: 'Bouldering Pyramid (3-2-1-2-3)',
+      source: 'Max Strength Bouldering Protocol',
+      doseHint: '5 difficulty steps (3/2/1/2/3 problems); max 2 tries each; ≥3 min rest.',
+      stopRule: 'Keep full rests throughout—do not rush the second half.',
+      ropeModes: ['Boulder'],
+      showSetsRest: true,
+      defaultSets: 11,
+      defaultRestMin: 3,
+      details: {
+        summary: 'A structured 11-problem strength pyramid stepping up to 1 peak problem and stepping back down.',
+        whatItTrains: 'Consistent strength execution and 1st/2nd-try efficiency.',
+        howToPickLoadOrGrade: 'Example for V5–V6: 3×V3 → 2×V4 → 1×V5/V6 → 2×V4 → 3×V3.',
+        stepByStep: [
+          'Climb 3 base problems, 2 medium, 1 peak, then step back down (2 medium, 3 base).',
+          'Take at most 2 tries per problem.',
+          'Rest at least 3 minutes between tries.',
+        ],
+        whenToStop: 'Skip the down-pyramid if you feel fatigued after the peak.',
+        howToProgress: 'Move the peak up one grade once all 11 problems go smoothly.',
+        commonMistakes: ['Rushing the final 5 problems with 30-second rests.'],
+      },
+    },
+    {
+      id: 'themed_bouldering',
+      label: 'Themed Bouldering (Grip or Style Focus)',
+      source: 'Themed Strength Protocol',
+      doseHint: '15 tries total across 3 problems (5–6 moves) matching one grip or style; ≥3 min rest.',
+      stopRule: 'Keep your chosen movement/grip focus on every attempt.',
+      ropeModes: ['Boulder', 'Spray Wall', 'MoonBoard'],
+      showSetsRest: true,
+      defaultSets: 15,
+      defaultRestMin: 3,
+      details: {
+        summary: 'Pick one grip or style weakness (slopers, pinches, heel hooks, drop knees) and build a 3-problem strength session around it.',
+        whatItTrains: 'Specific strength and movement skill on styles you find awkward outdoors.',
+        howToPickLoadOrGrade: '3 problems around V4–V6 featuring your target hold type or angle.',
+        stepByStep: [
+          'Choose a clear theme (e.g., tufa pinches or steep pockets for your target crag).',
+          'Take up to 5 focused tries on each of the 3 problems (15 tries max).',
+          'Rest 3–4 minutes between tries.',
+        ],
+        whenToStop: 'End when grip precision fades.',
+        howToProgress: 'Try the same theme on steeper terrain or smaller holds.',
+        commonMistakes: ['Skipping the theme and defaulting to your favorite crimp style.'],
+      },
+    },
+    {
+      id: 'lockoff_tension',
+      label: 'Lock-Off & Steep Body Tension',
+      source: 'Steep Lock-Off Protocol',
+      doseHint: '2–3s controlled pauses or feet-on steep problems (≥40°); 12–15 tries, ≥3 min rest.',
+      stopRule: 'Use positive holds and keep shoulders active; stop if form breaks.',
+      ropeModes: ['Boulder', 'Spray Wall', 'MoonBoard'],
+      showSetsRest: true,
+      defaultSets: 12,
+      defaultRestMin: 3,
+      details: {
+        summary: 'Steep-wall strength practice holding 2–3 second pauses before grabbing holds or keeping feet glued on 40°+ overhangs.',
+        whatItTrains: 'Shoulder lock-off strength, core-to-toe tension, and static control on steep rock.',
+        howToPickLoadOrGrade: 'V3–V5 problems on steep 40° terrain with positive holds.',
+        stepByStep: [
+          'Hover your hand 2–3 seconds over each next hold before grabbing it (or climb with strict no-foot-cut tension).',
+          'Take 3–4 tries across 3–5 problems (12–15 tries total).',
+          'Rest ≥3 minutes between tries.',
+        ],
+        whenToStop: 'Stop if you swing off holds or rush the pause.',
+        howToProgress: 'Use slightly smaller holds or steeper angles.',
+        commonMistakes: ['Cutting feet unnecessarily instead of pressing through your toes.'],
+      },
+    },
+    {
+      id: 'crux_projecting',
+      label: 'Outdoor / Lead Crux Projecting & Redpoint',
+      source: '6-Pathway Coaching Framework',
+      doseHint: '2–3 serious redpoint or crux-rehearsal tries with full 15–30 min rests.',
+      stopRule: 'Stop when quality drops—never force an exhausted 4th project burn.',
+      ropeModes: ['Outdoor Lead', 'Lead', 'Top Rope', 'Boulder'],
+      showSetsRest: true,
+      defaultSets: 3,
+      defaultRestMin: 20,
+      details: {
+        summary: 'Full-rest projecting on your hardest outdoor or indoor sport routes to dial cruxes and execute clean redpoints.',
+        whatItTrains: 'Maximal route execution, crux sequence mastery, and redpoint tactics.',
+        howToPickLoadOrGrade: 'Your project grade (5.11c–5.12c outdoors, or hard indoor lead projects).',
+        stepByStep: [
+          'Warm up on 2 easy routes before tying into the project.',
+          'Try 1: Hang quickdraws and dial crux moves + rests.',
+          'Rest 20–30 minutes, then give 1–2 committed redpoint attempts.',
+        ],
+        whenToStop: 'Stop when coordination gets clunky or skin overheats.',
+        howToProgress: 'Track fewer hangs per try, cleaner rests, and higher high-points.',
+        commonMistakes: ['Resting only 10 minutes or skipping a proper warm-up on a cold crag morning.'],
+      },
+    },
+  ],
+};
+
+export const FINGER_EXERCISE_CATALOG: FingerExerciseDefinition[] = [
+  {
+    id: 'pickup_block',
+    label: 'Pickup Block (No-Hang)',
+    source: 'No-Hang Pickup Protocol',
+    doseHint: '3–4 sets × 3–5 reps @ 3s pull, 3–4 min rest between sets (1–2 RIR).',
+    details: {
+      summary: 'Single-hand pulling from the floor on a portable block—zero shoulder strain and easy to pair before climbing.',
+      whatItTrains: 'Maximum finger strength per hand while keeping whole-body fatigue very low.',
+      howToPickLoadOrGrade: 'Pick a weight where your last rep feels hard with 1–2 clean reps left in reserve (RIR 1–2).',
+      stepByStep: [
+        'Warm up gradually with 3–4 light pulls (e.g., 20 kg → 25 kg → 30 kg).',
+        'Do 3–4 reps of 3-second clean pulls per hand (= 1 set).',
+        'Rest 3–4 minutes between sets.',
+      ],
+      whenToStop: 'Stop adding weight if your half-crimp opens up or RIR drops to 0.',
+      howToProgress: 'Add +0.5 to +1.0 kg once all sets feel like 2 RIR with crisp form.',
+      commonMistakes: ['Yanking off the floor instead of building tension smoothly over 1 second.'],
+    },
+  },
+  {
+    id: 'one_arm_hang',
+    label: '1-Arm Assisted Hang (Pulley)',
+    source: 'Unilateral Max Hang Protocol',
+    doseHint: '4 sets × 1 rep × 7–10s hold with counterweight pulley, 4–5 min rest.',
+    details: {
+      summary: 'Single-arm hang on a 20–22mm edge using a pulley counterweight to control exact load.',
+      whatItTrains: 'High-intensity unilateral finger strength and active shoulder stability.',
+      howToPickLoadOrGrade: 'Use enough counterweight so you hold 7–10s cleanly with 1–2s in reserve.',
+      stepByStep: [
+        'Warm up shoulders (scapular pulls) and progressive light hangs.',
+        'Hang 7–10 seconds per arm with active shoulder posture.',
+        'Rest 4–5 minutes between sets.',
+      ],
+      whenToStop: 'Stop if your shoulder sags or grip slips before 7 seconds.',
+      howToProgress: 'Remove 1–2 kg of counterweight assistance after 2–3 clean weeks.',
+      commonMistakes: ['Hanging passively on relaxed shoulders instead of engaging your lats/scapula.'],
+    },
+  },
+  {
+    id: 'two_arm_hang',
+    label: '2-Arm Max Hang',
+    source: 'Bilateral Max Hang Protocol',
+    doseHint: '4–5 sets × 1 rep × 10s hold on 20mm edge, 3 min rest (1–3s in reserve).',
+    details: {
+      summary: 'Classic two-arm weighted hang on a 20mm hangboard edge for 10 seconds.',
+      whatItTrains: 'Maximal finger strength in half-crimp or open-hand grip.',
+      howToPickLoadOrGrade: 'Add weight (belt/harness) so 10 seconds leaves 1–3 seconds in reserve.',
+      stepByStep: [
+        'Warm up with 15 minutes of easy climbing or progressive light hangs.',
+        'Hang 10 seconds with engaged shoulders and clean grip.',
+        'Rest a full 3 minutes between sets.',
+      ],
+      whenToStop: 'End if fingers slip before 10s or half-crimp form breaks.',
+      howToProgress: 'Increase load slightly (or move to a smaller edge) only when 13+ seconds feels doable.',
+      commonMistakes: ['Shortening rest to 90 seconds, turning strength into endurance.'],
+    },
+  },
+  {
+    id: 'strength_hangs_10_5',
+    label: 'Strength Hangs (10s on / 5s off)',
+    source: 'Hangboard Endurance Protocol',
+    doseHint: '4–5 sets × 4–5 reps (10s hang / 5s rest), 1–2 min between sets.',
+    details: {
+      summary: 'Short-rest cluster hangs (10s on, 5s off) bridging max strength and local strength-endurance.',
+      whatItTrains: 'Sustained finger force across short hold sequences.',
+      howToPickLoadOrGrade: 'Bodyweight or light added weight (~80–85% max) in half crimp.',
+      stepByStep: [
+        'Complete 4–5 reps of 10s hanging / 5s shaking off.',
+        'Rest 1–2 minutes between sets.',
+        'Perform 4–5 sets total.',
+      ],
+      whenToStop: 'Stop if you cannot hold the full 10s on rep 4.',
+      howToProgress: 'Build from 4 reps/sets up to 5 before adding small weight.',
+      commonMistakes: ['Using max-hang weight and failing on rep 2.'],
+    },
+  },
+  {
+    id: 'repeaters_7_3',
+    label: 'Repeaters (7s on / 3s off)',
+    source: 'Intermittent Repeater Protocol',
+    doseHint: '4–5 sets × 7 reps (7s hang / 3s rest), 2–3 min between sets.',
+    details: {
+      summary: 'Classic 7:3 intermittent repeaters for local forearm endurance on a hangboard.',
+      whatItTrains: 'Local capillary endurance and repeated gripping/releasing.',
+      howToPickLoadOrGrade: 'Choose weight/assistance where the 7th rep feels hard but clean.',
+      stepByStep: [
+        'Hang 7s, rest 3s, repeat 7 times (70s total per set).',
+        'Rest 2–3 minutes between sets.',
+        'Complete 4–5 sets.',
+      ],
+      whenToStop: 'Stop the set if grip opens before rep 6.',
+      howToProgress: 'Complete all sets cleanly before adding 1–2 kg.',
+      commonMistakes: ['Starting too heavy and turning it into a max test.'],
+    },
+  },
+  {
+    id: 'short_repeaters',
+    label: 'Short Repeaters (10s on / 30s off)',
+    source: 'Long-Rest Repeater Protocol',
+    doseHint: '3–5 sets × 6 reps (10s hang / 30s rest), 1 min between sets.',
+    details: {
+      summary: 'Controlled repeaters with 30s rests between 10s hangs, alternating half-crimp and open-hand.',
+      whatItTrains: 'Grip stamina across different hand positions.',
+      howToPickLoadOrGrade: 'Bodyweight or light assistance on a comfortable 20mm+ edge.',
+      stepByStep: [
+        'Hang 10s, rest 30s × 6 reps.',
+        'Rest 1 minute between sets (alternate half-crimp & open-hand).',
+        'Complete 3–5 sets.',
+      ],
+      whenToStop: 'Stop if shoulders fatigue or form slips.',
+      howToProgress: 'Build from 3 sets to 5 sets cleanly before adding weight.',
+      commonMistakes: ['Using full crimp with locked thumb.'],
+    },
+  },
+  {
+    id: 'hang_on_30s',
+    label: 'Hang On (30s Endurance Hang)',
+    source: 'Hangboard Endurance Protocol',
+    doseHint: 'Up to 8 sets × 30s continuous hang, 3 min rest.',
+    details: {
+      summary: 'Long 30-second continuous hangs building steady grip stamina and shoulder posture.',
+      whatItTrains: 'Isometric endurance and relaxed grip efficiency.',
+      howToPickLoadOrGrade: 'Pick a load/edge you can hold for 30s with a slight reserve.',
+      stepByStep: [
+        'Hang continuously for 30 seconds with active shoulders.',
+        'Rest 3 minutes.',
+        'Repeat for 4–8 sets.',
+      ],
+      whenToStop: 'End the set before form breaks.',
+      howToProgress: 'Increase weight slightly only when 40s feels comfortable.',
+      commonMistakes: ['Holding your breath during the 30-second hang.'],
+    },
+  },
+  {
+    id: 'test',
+    label: 'Strength Benchmark Test',
+    source: 'Max Force Benchmark Protocol',
+    doseHint: 'Progressive ramp up to max 7–10s hold or 3s max pickup, 4–5 min rest.',
+    details: {
+      summary: 'Periodic benchmark to measure your 100% finger load on a consistent edge and grip.',
+      whatItTrains: 'Measures peak force (% bodyweight) so training loads stay calibrated.',
+      howToPickLoadOrGrade: 'Start around 60% and add 2–5 kg per attempt with 4–5 min full rests.',
+      stepByStep: [
+        'Warm up completely over 15–20 minutes.',
+        'Make 3–5 progressive single attempts, resting 4–5 min between max tries.',
+        'Record exact edge mm, grip, body mass, and max clean weight.',
+      ],
+      whenToStop: 'Stop as soon as you find your cleanest max—do not keep retrying after failing.',
+      howToProgress: 'Retest only every 6–8 weeks when fresh.',
+      commonMistakes: ['Testing while tired or comparing 8mm numbers directly to 10mm numbers.'],
+    },
+  },
+];
+
+export const FEELING_STRONG_SCALE = [
+  { level: 1, label: 'Terrible', desc: 'Drained / struggling / low coordination' },
+  { level: 2, label: 'Low', desc: 'Below normal / heavy / sluggish' },
+  { level: 3, label: 'Normal', desc: 'Steady normal feeling' },
+  { level: 4, label: 'Strong', desc: 'Snappy, controlled & high quality' },
+  { level: 5, label: 'Top Shape', desc: 'Peak freshness, power & flow' },
+];
+
+export const TECHNIQUE_CUES = [
+  'No specific cue',
+  'Quiet / Precise Feet',
+  'Find the Rest / Relax Arms',
+  'Plan Then Climb (Thinkbox / Playbox)',
+  'Route Reading & Rest Map',
+  'Steady Breathing & Pace',
+  'Section Linking',
+];
+
+export const WHITE_PAPER_PRINCIPLES = [
+  'Three-Pillar Separation (R01/R31): Fresh Strength, Power Endurance / rest recovery, and low-pump Endurance are trained and tracked separately.',
+  'Dose & Quality Protection (R11/R16/R24): Keep full rests—never shorten rests just to finish a workout label. Stop or simplify when movement quality drops.',
+  'No Catch-Up Stacking (R23): Missed or changed sessions are never repaid by doubling the next workout.',
+  'Outdoor Load Accounting (R14): Outdoor days count toward weekly load and adjust surrounding indoor intensity.',
+  'Peaking & Taper (R25): Keep finger force and crisp moves while cutting total duration 40–60% in the final 1–2 weeks before your target goal trip.',
+];
+
+export function findMethodMeta(drillId: string | null | undefined): MethodDefinition | undefined {
+  if (!drillId) return undefined;
+  for (const list of Object.values(CLIMBING_METHODS_BY_TYPE)) {
+    const found = list.find((m) => m.id === drillId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export function findFingerMeta(protoId: string | null | undefined): FingerExerciseDefinition | undefined {
+  if (!protoId) return undefined;
+  return FINGER_EXERCISE_CATALOG.find((f) => f.id === protoId);
+}
+
+const OFFLINE_PROGRAM_KEY = 'climblog_offline_program_v3';
+
+export const DEFAULT_SEEDED_PROGRAM_WEEKS: ProgramWeek[] = [];
+
+export function loadOfflineProgram(): ProgramWeek[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_PROGRAM_KEY);
+    if (!raw) return DEFAULT_SEEDED_PROGRAM_WEEKS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    if (parsed && Array.isArray(parsed.weeks) && parsed.weeks.length > 0) return parsed.weeks;
+    return DEFAULT_SEEDED_PROGRAM_WEEKS;
+  } catch {
+    return DEFAULT_SEEDED_PROGRAM_WEEKS;
+  }
+}
+
+export function saveOfflineProgram(weeks: ProgramWeek[]): void {
+  localStorage.setItem(OFFLINE_PROGRAM_KEY, JSON.stringify({ updated_at: new Date().toISOString(), weeks }));
+}
+
+export function findOfflineSuggestionForDate(weeks: ProgramWeek[], targetDate: string): {
+  week: ProgramWeek | null;
+  exact: ProgramSession | null;
+  thisWeekSessions: ProgramSession[];
+} {
+  const allSessions = weeks.flatMap((w) => w.sessions || []);
+  const exact = allSessions.find((s) => s.date === targetDate) || null;
+  const week =
+    weeks.find((w) => (w.sessions || []).some((s) => s.date === targetDate)) ||
+    weeks.find((w) => targetDate >= w.start_date && targetDate <= addDaysIso(w.start_date, 6)) ||
+    null;
+  return {
+    week,
+    exact,
+    thisWeekSessions: week?.sessions || [],
+  };
+}
+
+function addDaysIso(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}

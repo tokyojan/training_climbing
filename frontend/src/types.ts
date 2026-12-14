@@ -1,0 +1,329 @@
+export type SessionPillar = 'Endurance' | 'Power Endurance' | 'Strength';
+
+export interface DailyHealthRow {
+  date: string;
+  sleep_total_min: number | null;
+  sleep_deep_min: number | null;
+  sleep_rem_min: number | null;
+  sleep_core_min: number | null;
+  sleep_awake_min: number | null;
+  sleep_score: number | null;
+  sleep_source: string | null;
+  bedtime_local: string | null;
+  wake_local: string | null;
+  hrv_ms: number | null;
+  hrv_overnight_ms: number | null;
+  hrv_effective_ms: number | null;
+  hrv_60d_avg: number | null;
+  hrv_60d_low: number | null;
+  hrv_60d_high: number | null;
+  rhr_bpm: number | null;
+  rhr_60d_avg: number | null;
+  rhr_60d_low: number | null;
+  rhr_60d_high: number | null;
+  resp_rate: number | null;
+  body_mass_kg: number | null;
+  body_fat_pct: number | null;
+  lean_mass_kg: number | null;
+  readiness_score: number | null;
+}
+
+export interface FingerSession {
+  external_id: string;
+  date: string;
+  week_code: string | null;
+  source: string;
+  protocol_type: string;
+  grip_type: string | null;
+  edge_mm: number | null;
+  sets: number | null;
+  reps: number | null;
+  weight_kg: number | null;
+  hold_sec: number | null;
+  rest_sec: number | null;
+  rir_left: number | null;
+  rir_right: number | null;
+  feeling_strong: number | null;
+  sleep_ok: number | null;
+  watch_sleep_score: number | null;
+  watch_sleep_min?: number | null;
+  is_deload: number;
+  warmup_ok: number;
+  adherence_status: string | null;
+  completed: number;
+  raw_notes: string | null;
+  body_mass_kg: number;
+  effective_load_kg: number | null;
+  pct_bw: number | null;
+}
+
+export interface WatchWorkout {
+  external_id: string;
+  date: string;
+  start_time: string;
+  activity_type: string;
+  duration_min: number | null;
+  active_kcal: number | null;
+  hr_avg: number | null;
+  hr_min: number | null;
+  hr_max: number | null;
+  temp_c: number | null;
+  humidity_pct: number | null;
+  timezone: string | null;
+  indoor: number | null;
+}
+
+export interface ClimbingSession {
+  external_id: string;
+  date: string;
+  week_code: string | null;
+  weekday: string | null;
+  source: string;
+  session_type: SessionPillar | string | null;
+  drill_type: string | null;
+  rope_mode: string | null;
+  wall_angle: string | null;
+  session_ending: string | null;
+  category: string;
+  location_style: string | null;
+  duration_min: number | null;
+  rpe: number | null;
+  peak_pump: number | null;
+  feeling_strong: number | null;
+  sleep_ok: number | null;
+  watch_sleep_score: number | null;
+  watch_sleep_min?: number | null;
+  is_deload: number;
+  warmup_ok: number;
+  technique_cue: string | null;
+  sets_count: number | null;
+  rest_min: number | null;
+  adherence_status: string | null;
+  deviation_reason: string | null;
+  arc_minutes: number | null;
+  green_circuit_max_hold: number | null;
+  grades_summary: string | null;
+  raw_notes: string;
+  watch_segments?: WatchWorkout[];
+  watch_duration_min?: number | null;
+  watch_hr_avg?: number | null;
+  watch_hr_drift?: number | null;
+}
+
+export interface ProgramSession {
+  id: string;
+  week_code: string;
+  weekday: string;
+  iso_weekday: number;
+  date: string;
+  is_deload: number;
+  session_type: SessionPillar;
+  drill_type: string;
+  rope_mode: string | null;
+  target_dose: string | null;
+  prescription_summary: string;
+  stop_rule: string | null;
+  technique_cue: string | null;
+  include_finger: number;
+  finger_prescription: string | null;
+  finger_protocol: string | null;
+  finger_edge_mm: number | null;
+  finger_sets: number | null;
+  finger_reps: number | null;
+  finger_weight_kg: number | null;
+  status: string;
+  updated_by?: string;
+  updated_at?: string;
+}
+
+export interface ProgramWeek {
+  week_code: string;
+  date_range: string;
+  start_date: string;
+  phase_label: string;
+  is_deload: number;
+  week_notes: string;
+  sessions: ProgramSession[];
+  actual_climbing?: ClimbingSession[];
+  actual_finger?: FingerSession[];
+  changed?: boolean;
+}
+
+export interface TodaySuggestion {
+  target_date: string;
+  week_code: string;
+  is_deload_week: boolean;
+  exact_match: ProgramSession | null;
+  next_upcoming: ProgramSession | null;
+  this_week_sessions: ProgramSession[];
+}
+
+export interface ProgramPayload {
+  current_week_code: string;
+  days_to_goal: number | null;
+  goal_date: string | null;
+  goal_label: string;
+  weeks: ProgramWeek[];
+  today_suggestion: TodaySuggestion;
+  revisions: Array<{
+    id: number;
+    created_at: string;
+    model_used: string | null;
+    summary: string;
+  }>;
+}
+
+export interface AdaptPreview {
+  model_used: string;
+  used_llm: boolean;
+  insights_markdown: string;
+  proposed_weeks: ProgramWeek[];
+}
+
+export interface PlannedWeek {
+  week_code: string;
+  date_range: string;
+  start_date: string;
+  tuesday_plan: string;
+  thursday_plan: string;
+  weekend_plan: string;
+  actual_climbing?: Array<{
+    date: string;
+    weekday: string;
+    session_type?: string;
+    drill_type?: string;
+    rope_mode?: string;
+    category: string;
+    rpe: number | null;
+    peak_pump: number | null;
+    feeling_strong?: number | null;
+    sleep_ok?: number | null;
+    watch_sleep_score?: number | null;
+    arc_minutes: number | null;
+    raw_notes: string;
+  }>;
+  actual_finger?: Array<{
+    date: string;
+    protocol_type: string;
+    edge_mm: number | null;
+    weight_kg: number | null;
+    pct_bw: number | null;
+    sets: number | null;
+    reps: number | null;
+    feeling_strong?: number | null;
+    sleep_ok?: number | null;
+    watch_sleep_score?: number | null;
+  }>;
+}
+
+export interface PumpScaleRow {
+  level: number;
+  meaning: string;
+  description: string;
+}
+
+export interface CoachMemoryItem {
+  id: number;
+  category: string;
+  content: string;
+  created_at: string;
+}
+
+export interface DashboardPayload {
+  kpis: {
+    current_week_code: string;
+    days_to_goal: number | null;
+    goal_date: string | null;
+    goal_label: string;
+    latest_body_mass_kg: number | null;
+    avg_feeling_strong: number | null;
+    pillar_counts: Record<SessionPillar, number>;
+    latest_10mm_pickup: FingerSession | null;
+    best_10mm_pickup: FingerSession | null;
+    best_8mm_pickup: FingerSession | null;
+    best_one_arm: FingerSession | null;
+    total_finger_sessions: number;
+    total_climbing_sessions: number;
+    total_watch_climbing_workouts: number;
+  };
+  alerts: Array<{ level: string; title: string; detail: string }>;
+  health: {
+    series: DailyHealthRow[];
+    latest: DailyHealthRow | null;
+    baselines: Record<string, number | null>;
+    latest_date: string | null;
+    days_since_sync: number | null;
+  };
+  weekly: {
+    current_week_code: string;
+    days_to_goal: number | null;
+    goal_date: string | null;
+    goal_label: string;
+    weekly_rollups: Array<{
+      week_code: string;
+      climbing_count: number;
+      finger_count: number;
+      arc_minutes: number;
+      avg_rpe: number | null;
+      max_pump: number | null;
+      avg_feeling_strong: number | null;
+      endurance_count: number;
+      power_endurance_count: number;
+      strength_count: number;
+      is_deload: number;
+      peak_pickup_kg: number | null;
+      peak_pickup_pct_bw: number | null;
+    }>;
+    plan_vs_actual: PlannedWeek[];
+  };
+  today_suggestion: TodaySuggestion;
+  recent_climbing: ClimbingSession[];
+  recent_finger: FingerSession[];
+  pump_scale: PumpScaleRow[];
+  memories: CoachMemoryItem[];
+}
+
+export interface CoachModelOption {
+  id: string;
+  label: string;
+  description: string;
+  cli_model: string;
+  effort: string;
+}
+
+export interface CoachModeOption {
+  id: string;
+  label: string;
+  prompt: string;
+}
+
+export interface CoachStatus {
+  agy_found: boolean;
+  agy_path: string | null;
+  authenticated: boolean;
+  auth_detail?: string;
+  available_models_raw: string;
+  models: CoachModelOption[];
+  modes: CoachModeOption[];
+  setup_commands?: string[];
+  message: string;
+}
+
+export interface CoachConversation {
+  id: number;
+  created_at: string;
+  model_requested: string;
+  model_resolved: string | null;
+  mode: string;
+  prompt_question: string | null;
+  response_markdown: string;
+  duration_sec: number | null;
+}
+
+export interface AppSettings {
+  inbox_dir: string;
+  icloud_inbox_dir: string;
+  model_slug_carbon_high: string;
+  model_slug_neon: string;
+  model_slug_opus: string;
+}

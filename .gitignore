@@ -1,0 +1,20 @@
+# Original user data archives & sensitive health data
+health-data.zip
+*.textClipping
+apple_health_export/
+
+# Runtime database & inbox files
+data/coach.db*
+data/inbox/*
+!data/inbox/.gitkeep
+
+# Python & Node artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+
+# macOS
+.DS_Store

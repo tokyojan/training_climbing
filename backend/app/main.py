@@ -1,0 +1,480 @@
+"""FastAPI backend for the local Climbing & Finger Strength AI Coach."""
+
+from __future__ import annotations
+
+import shutil
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app.ai_coach import (
+    COACH_MODES,
+    apply_program_adaptation,
+    build_coach_context_pack,
+    get_agy_status,
+    propose_program_adaptation,
+    run_coach_query,
+    spawn_agy_login,
+    undo_last_program_revision,
+)
+from app.analytics import (
+    compute_climbing_with_watch,
+    compute_health_readiness_series,
+    enrich_finger_sessions,
+    get_dashboard_payload,
+    get_program_payload,
+)
+from app.db import (
+    DEFAULT_DB_PATH,
+    INBOX_DIR,
+    PROJECT_ROOT,
+    db_session,
+    get_setting,
+    init_db,
+    set_setting,
+    upsert_climbing_sessions,
+    upsert_finger_sessions,
+    upsert_program_weeks,
+    utc_now_iso,
+)
+from app.knowledge_base import (
+    CLIMBING_METHOD_CATALOG,
+    FINGER_EXERCISE_CATALOG,
+    TECHNIQUE_MENTAL_CUES,
+    TRAINING_PRINCIPLES,
+)
+from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
+from app.sync_service import sync_all_sources, sync_from_macos_notes
+
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db(DEFAULT_DB_PATH)
+    with db_session(DEFAULT_DB_PATH) as conn:
+        sync_all_sources(conn)
+    yield
+
+
+app = FastAPI(title="Climbing & Finger AI Coach", version="3.0.0", lifespan=lifespan)
+
+ALLOWED_LOCAL_ORIGINS = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_LOCAL_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+class CoachAskRequest(BaseModel):
+    model: str = "carbon_high"
+    mode: str = "weekly_review"
+    question: str = ""
+
+
+class MemoryCreateRequest(BaseModel):
+    category: str = "coach_note"
+    content: str = Field(..., min_length=2)
+
+
+class SettingsUpdateRequest(BaseModel):
+    icloud_inbox_dir: str | None = None
+    model_slug_carbon_high: str | None = None
+    model_slug_neon: str | None = None
+    model_slug_opus: str | None = None
+
+
+class FingerSessionCreate(BaseModel):
+    id: str | None = None
+    date: str
+    protocol_type: str = "pickup_block"
+    grip_type: str = "half crimp"
+    edge_mm: float | None = 10.0
+    sets: int | None = 3
+    reps: int | None = 4
+    weight_kg: float | None = None
+    hold_sec: float | None = 3.0
+    rest_sec: int | None = 180
+    rir_left: float | None = None
+    rir_right: float | None = None
+    feeling_strong: int | None = 3
+    sleep_ok: bool | int | None = None
+    watch_sleep_score: float | None = None
+    is_deload: bool = False
+    warmup_ok: bool = True
+    adherence_status: str | None = None
+    completed: bool = True
+    notes: str = ""
+
+
+class ClimbingSessionCreate(BaseModel):
+    id: str | None = None
+    date: str
+    session_type: str = "Endurance"
+    drill_type: str | None = None
+    rope_mode: str | None = None
+    wall_angle: str | None = None
+    session_ending: str | None = None
+    category: str = ""
+    location_style: str = ""
+    duration_min: float | None = None
+    rpe: float | None = None
+    peak_pump: float | None = None
+    feeling_strong: int | None = 3
+    sleep_ok: bool | int | None = None
+    watch_sleep_score: float | None = None
+    is_deload: bool = False
+    warmup_ok: bool = True
+    technique_cue: str | None = None
+    sets_count: int | None = None
+    rest_min: float | None = None
+    adherence_status: str | None = None
+    deviation_reason: str | None = None
+    arc_minutes: float | None = None
+    green_circuit_max_hold: int | None = None
+    grades_summary: str = ""
+    notes: str = ""
+
+
+class ProgramSessionUpdateRequest(BaseModel):
+    session_type: str | None = None
+    drill_type: str | None = None
+    rope_mode: str | None = None
+    is_deload: int | None = None
+    prescription_summary: str | None = None
+    stop_rule: str | None = None
+    technique_cue: str | None = None
+    include_finger: int | None = None
+    finger_prescription: str | None = None
+    finger_sets: int | None = None
+    finger_reps: int | None = None
+    finger_weight_kg: float | None = None
+    status: str | None = None
+
+
+class ProgramWeekUpdateRequest(BaseModel):
+    week_code: str
+    date_range: str | None = None
+    start_date: str | None = None
+    phase_label: str | None = None
+    is_deload: int = 0
+    week_notes: str = ""
+
+
+class ProgramAdaptRequest(BaseModel):
+    model: str = "carbon_high"
+    note: str = ""
+    use_rule_fallback: bool = True
+
+
+class ProgramApplyRequest(BaseModel):
+    proposed_weeks: list[dict[str, Any]]
+    summary: str = "AI Program Adaptation"
+    model_used: str = "AI Coach"
+
+
+@app.get("/api/healthcheck")
+def healthcheck() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/catalog")
+def api_catalog() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        pump_scale = [dict(r) for r in conn.execute("SELECT * FROM pump_scale ORDER BY level ASC").fetchall()]
+    return {
+        "methods_by_type": CLIMBING_METHOD_CATALOG,
+        "finger_exercises": FINGER_EXERCISE_CATALOG,
+        "technique_cues": TECHNIQUE_MENTAL_CUES,
+        "principles": [{"category": c, "content": txt} for c, txt in TRAINING_PRINCIPLES],
+        "pump_scale": pump_scale,
+    }
+
+
+@app.get("/api/health/trends")
+def api_health_trends() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return compute_health_readiness_series(conn, limit=None)
+
+
+@app.get("/api/dashboard")
+def api_dashboard() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return get_dashboard_payload(conn)
+
+
+@app.get("/api/finger")
+def api_get_finger() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        sessions = enrich_finger_sessions(conn)
+        return {"sessions": sessions[::-1]}
+
+
+@app.post("/api/finger")
+def api_create_finger(payload: FingerSessionCreate) -> dict[str, Any]:
+    entry = payload.model_dump()
+    entry["id"] = entry.get("id") or f"web-{uuid.uuid4().hex[:10]}"
+    entry["type"] = "finger"
+    f_rows, _ = parse_pwa_payload([entry])
+    with db_session(DEFAULT_DB_PATH) as conn:
+        upsert_finger_sessions(conn, f_rows)
+        mark_matching_program_sessions(conn, [entry])
+    return {"saved": len(f_rows), "external_id": f_rows[0]["external_id"]}
+
+
+@app.get("/api/climbing")
+def api_get_climbing() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        data = compute_climbing_with_watch(conn)
+        schedule = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM planned_schedule ORDER BY start_date ASC").fetchall()
+        ]
+        pump_scale = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM pump_scale ORDER BY level ASC").fetchall()
+        ]
+        return {
+            "sessions": data["sessions"][::-1],
+            "climbing_workouts": data["climbing_workouts"][::-1],
+            "green_circuit_trend": data["green_circuit_trend"],
+            "schedule": schedule,
+            "pump_scale": pump_scale,
+        }
+
+
+@app.post("/api/climbing")
+def api_create_climbing(payload: ClimbingSessionCreate) -> dict[str, Any]:
+    entry = payload.model_dump()
+    entry["id"] = entry.get("id") or f"web-{uuid.uuid4().hex[:10]}"
+    entry["type"] = "climbing"
+    _, c_rows = parse_pwa_payload([entry])
+    with db_session(DEFAULT_DB_PATH) as conn:
+        upsert_climbing_sessions(conn, c_rows)
+        mark_matching_program_sessions(conn, [entry])
+    return {"saved": len(c_rows), "external_id": c_rows[0]["external_id"]}
+
+
+@app.get("/api/program")
+def api_get_program(date: str | None = None) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return get_program_payload(conn, target_date=date)
+
+
+@app.put("/api/program/session/{session_id}")
+def api_update_program_session(session_id: str, req: ProgramSessionUpdateRequest) -> dict[str, Any]:
+    updates = {k: v for k, v in req.model_dump().items() if v is not None}
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields provided to update.")
+    updates["updated_by"] = "user"
+    updates["updated_at"] = utc_now_iso()
+
+    set_clause = ", ".join(f"{k} = :{k}" for k in updates)
+    updates["id"] = session_id
+    with db_session(DEFAULT_DB_PATH) as conn:
+        cur = conn.execute(f"UPDATE program_sessions SET {set_clause} WHERE id = :id", updates)
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Program session not found.")
+        row = conn.execute("SELECT * FROM program_sessions WHERE id = ?", (session_id,)).fetchone()
+        return dict(row)
+
+
+@app.post("/api/program/week")
+def api_upsert_program_week(req: ProgramWeekUpdateRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        existing = conn.execute("SELECT * FROM program_weeks WHERE week_code = ?", (req.week_code,)).fetchone()
+        row = {
+            "week_code": req.week_code,
+            "date_range": req.date_range or (existing["date_range"] if existing else req.week_code),
+            "start_date": req.start_date or (existing["start_date"] if existing else "2026-12-14"),
+            "phase_label": req.phase_label or (existing["phase_label"] if existing else "Training Block"),
+            "is_deload": req.is_deload,
+            "week_notes": req.week_notes,
+            "updated_by": "user",
+            "updated_at": utc_now_iso(),
+        }
+        upsert_program_weeks(conn, [row])
+        conn.execute("UPDATE program_sessions SET is_deload = ? WHERE week_code = ?", (req.is_deload, req.week_code))
+        return row
+
+
+@app.post("/api/program/adapt")
+async def api_adapt_program(req: ProgramAdaptRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        try:
+            return await propose_program_adaptation(
+                conn,
+                model_key=req.model,
+                athlete_note=req.note,
+                use_rule_fallback=req.use_rule_fallback,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/program/apply")
+def api_apply_program(req: ProgramApplyRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return apply_program_adaptation(conn, req.proposed_weeks, req.summary, req.model_used)
+
+
+@app.post("/api/program/undo")
+def api_undo_program() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return undo_last_program_revision(conn)
+
+
+@app.post("/api/sync")
+def api_sync(force: bool = False) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return sync_all_sources(conn, force=force)
+
+
+@app.post("/api/sync/upload")
+async def api_sync_upload(files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    saved_names: list[str] = []
+    for f in files:
+        safe_name = Path(f.filename or f"upload-{uuid.uuid4().hex[:6]}.json").name
+        dest = INBOX_DIR / safe_name
+        with dest.open("wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved_names.append(safe_name)
+
+    with db_session(DEFAULT_DB_PATH) as conn:
+        result = sync_all_sources(conn, force=False)
+    return {"uploaded": saved_names, "sync_result": result}
+
+
+@app.post("/api/sync/apple-notes")
+def api_sync_apple_notes() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return sync_from_macos_notes(conn)
+
+
+@app.get("/api/coach/status")
+async def api_coach_status() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        status = await get_agy_status(conn)
+        status["modes"] = list(COACH_MODES.values())
+        return status
+
+
+@app.post("/api/coach/login")
+def api_coach_login() -> dict[str, Any]:
+    return spawn_agy_login()
+
+
+@app.get("/api/coach/context")
+def api_coach_context() -> dict[str, str]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return {"context_markdown": build_coach_context_pack(conn)}
+
+
+@app.get("/api/coach/history")
+def api_coach_history() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, created_at, model_requested, model_resolved, mode, prompt_question,
+                       response_markdown, duration_sec
+                FROM coach_conversations
+                ORDER BY id DESC
+                LIMIT 30
+                """
+            ).fetchall()
+        ]
+        return {"conversations": rows}
+
+
+@app.post("/api/coach/ask")
+async def api_coach_ask(req: CoachAskRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        try:
+            return await run_coach_query(conn, req.model, req.mode, req.question)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/coach/memory")
+def api_get_memory() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM coach_memory WHERE active = 1 ORDER BY id ASC").fetchall()
+        ]
+        return {"memories": rows}
+
+
+@app.post("/api/coach/memory")
+def api_add_memory(req: MemoryCreateRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        now = utc_now_iso()
+        cur = conn.execute(
+            "INSERT INTO coach_memory (category, content, created_at, active) VALUES (?, ?, ?, 1)",
+            (req.category.strip(), req.content.strip(), now),
+        )
+        return {"id": cur.lastrowid, "category": req.category, "content": req.content, "created_at": now}
+
+
+@app.delete("/api/coach/memory/{memory_id}")
+def api_delete_memory(memory_id: int) -> dict[str, bool]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        conn.execute("UPDATE coach_memory SET active = 0 WHERE id = ?", (memory_id,))
+        return {"deleted": True}
+
+
+@app.get("/api/settings")
+def api_get_settings() -> dict[str, str]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        return {
+            "inbox_dir": "data/inbox",
+            "icloud_inbox_dir": get_setting(conn, "icloud_inbox_dir", ""),
+            "model_slug_carbon_high": get_setting(conn, "model_slug_carbon_high", ""),
+            "model_slug_neon": get_setting(conn, "model_slug_neon", ""),
+            "model_slug_opus": get_setting(conn, "model_slug_opus", ""),
+        }
+
+
+@app.post("/api/settings")
+def api_update_settings(req: SettingsUpdateRequest) -> dict[str, str]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        for field in ("icloud_inbox_dir", "model_slug_carbon_high", "model_slug_neon", "model_slug_opus"):
+            val = getattr(req, field)
+            if val is not None:
+                set_setting(conn, field, val.strip())
+    return api_get_settings()
+
+
+if FRONTEND_DIST.is_dir():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str) -> FileResponse:
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API route not found")
+        dist_root = FRONTEND_DIST.resolve()
+        candidate = (dist_root / full_path).resolve()
+        if full_path and candidate.is_relative_to(dist_root) and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(dist_root / "index.html")
