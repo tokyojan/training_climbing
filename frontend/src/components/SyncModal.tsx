@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { FolderSync, Loader2, NotebookPen, Upload, X, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Copy, FolderSync, Loader2, NotebookPen, Upload, X, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AppSettings } from '../types';
 
@@ -84,6 +84,40 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
     }
   };
 
+  const handlePasteClipboard = async () => {
+    setBusy('clipboard');
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (!txt || !txt.trim().startsWith('{') && !txt.trim().startsWith('[')) {
+        setErrorMsg('Clipboard does not contain exported gym-log JSON.');
+        return;
+      }
+      const parsed = JSON.parse(txt);
+      const hasEntries =
+        Array.isArray(parsed) ||
+        (parsed && (Array.isArray(parsed.entries) || parsed.type === 'finger' || parsed.type === 'climbing'));
+      if (!hasEntries) {
+        setErrorMsg('Clipboard JSON is missing workout entries.');
+        return;
+      }
+      const fname = `gym-log-clipboard-${Date.now()}.json`;
+      const file = new File([txt], fname, { type: 'application/json' });
+      const res = await api.uploadFiles([file]);
+      setStatusMsg(`Imported from clipboard (${res.uploaded.join(', ')})!`);
+      await onSynced();
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error
+          ? `Clipboard paste failed: ${e.message}`
+          : 'Could not read clipboard. Copy JSON in ClimbLog first.'
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSaveIcloudPath = async () => {
     setBusy('settings');
     setErrorMsg(null);
@@ -151,23 +185,32 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
           </label>
 
           {/* Action Buttons */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <button
               onClick={() => handleScanInbox(false)}
               disabled={busy !== null}
-              className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               {busy === 'scan' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderSync className="h-4 w-4" />}
-              Scan Local Inbox Now
+              Scan Inbox
+            </button>
+
+            <button
+              onClick={handlePasteClipboard}
+              disabled={busy !== null}
+              className="flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+            >
+              {busy === 'clipboard' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Copy className="h-4 w-4" />}
+              Paste Phone JSON
             </button>
 
             <button
               onClick={handleAppleNotes}
               disabled={busy !== null}
-              className="flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2.5 text-sm font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50"
+              className="flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50"
             >
               {busy === 'notes' ? <Loader2 className="h-4 w-4 animate-spin" /> : <NotebookPen className="h-4 w-4 text-cyan-400" />}
-              Pull from macOS Apple Notes
+              Pull Apple Notes
             </button>
           </div>
 

@@ -86,7 +86,7 @@ export const App: React.FC = () => {
 
   if (isStandalonePwa) {
     return (
-      <div className="min-h-screen bg-[#0b0f17] px-3 pt-4">
+      <div className="pwa-safe-container bg-[#0b0f17]">
         <MobileLoggerPWA isStandalonePwa={true} />
       </div>
     );

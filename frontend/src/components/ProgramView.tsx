@@ -3,6 +3,7 @@ import {
   BookOpen,
   Calendar,
   CheckCircle2,
+  Copy,
   Download,
   Edit3,
   Loader2,
@@ -205,6 +206,16 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
     setMessage('Exported program-plan.json — open in iPhone ClimbLog → "Plan" button to update offline phone schedule.');
   };
 
+  const handleCopyPlanForPhone = async () => {
+    if (!program) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify({ weeks: program.weeks }, null, 2));
+      setMessage('Copied plan JSON to Clipboard! On your iPhone (Universal Clipboard), open ClimbLog → Paste Plan.');
+    } catch {
+      setError('Could not copy to clipboard — use Export Plan to iPhone instead.');
+    }
+  };
+
   if (!program) {
     return (
       <div className="flex h-48 items-center justify-center text-slate-400">
@@ -238,11 +249,18 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
             {showPrinciples ? 'Hide Evidence Rules' : '6-Pathway & Book Rules'}
           </button>
           <button
+            onClick={handleCopyPlanForPhone}
+            className="flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Copy Plan for iPhone
+          </button>
+          <button
             onClick={handleExportProgramToPhone}
             className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-slate-700"
           >
             <Download className="h-3.5 w-3.5" />
-            Export Plan to iPhone
+            Export Plan File
           </button>
         </div>
       </div>

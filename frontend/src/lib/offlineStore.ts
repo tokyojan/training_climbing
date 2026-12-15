@@ -62,6 +62,76 @@ export interface OfflineClimbingEntry {
 export type OfflineEntry = OfflineFingerEntry | OfflineClimbingEntry;
 
 const STORAGE_KEY = 'climblog_offline_entries_v3';
+const IDB_NAME = 'climblog_idb_v1';
+const IDB_STORE = 'kv';
+
+function openIdb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function idbGet<T>(key: string): Promise<T | null> {
+  const db = await openIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => resolve((req.result as T) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function idbSet(key: string, value: unknown): Promise<void> {
+  const db = await openIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(value, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function initPersistentStorage(): Promise<OfflineEntry[] | null> {
+  try {
+    await navigator.storage?.persist?.();
+  } catch {
+    // ignore
+  }
+  const current = loadOfflineEntries();
+  if (current.length === 0) {
+    const backedUp = await idbGet<OfflineEntry[]>(STORAGE_KEY);
+    if (Array.isArray(backedUp) && backedUp.length > 0) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(backedUp));
+      return backedUp;
+    }
+  } else {
+    void idbSet(STORAGE_KEY, current);
+  }
+  return null;
+}
 
 export function computeIsoWeekCode(dateStr: string): string {
   const parts = dateStr.split('-').map(Number);
@@ -89,11 +159,24 @@ export function loadOfflineEntries(): OfflineEntry[] {
 
 export function saveOfflineEntries(entries: OfflineEntry[]): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
+  void idbSet(STORAGE_KEY, entries);
 }
 
 export function addOfflineEntry(entry: OfflineEntry): OfflineEntry[] {
   const existing = loadOfflineEntries();
   const next = [entry, ...existing];
+  saveOfflineEntries(next);
+  return next;
+}
+
+export function updateOfflineEntry(updated: OfflineEntry): OfflineEntry[] {
+  const existing = loadOfflineEntries();
+  const idx = existing.findIndex((e) => e.id === updated.id);
+  const cleanUpdated: OfflineEntry = { ...updated, synced: false };
+  const next =
+    idx >= 0
+      ? existing.map((e, i) => (i === idx ? cleanUpdated : e))
+      : [cleanUpdated, ...existing];
   saveOfflineEntries(next);
   return next;
 }
@@ -110,10 +193,8 @@ export function markAllSynced(): OfflineEntry[] {
   return next;
 }
 
-export async function exportAndShareEntries(entries: OfflineEntry[]): Promise<'shared' | 'downloaded'> {
-  const today = new Date().toISOString().slice(0, 10);
-  const filename = `gym-log-${today}.json`;
-  const payload = JSON.stringify(
+export function buildExportPayloadJson(entries: OfflineEntry[]): string {
+  return JSON.stringify(
     {
       schema: 'climblog-pwa-v3',
       exported_at: new Date().toISOString(),
@@ -122,16 +203,35 @@ export async function exportAndShareEntries(entries: OfflineEntry[]): Promise<'s
     null,
     2
   );
+}
+
+export async function exportAndShareEntries(
+  entries: OfflineEntry[]
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  const local = new Date(now.getTime() - offsetMs);
+  const today = local.toISOString().slice(0, 10);
+  const hhmmss = local.toISOString().slice(11, 19).replace(/:/g, '');
+  const filename = `gym-log-${today}-${hhmmss}.json`;
+  const payload = buildExportPayloadJson(entries);
 
   const file = new File([payload], filename, { type: 'application/json' });
 
   if (typeof navigator !== 'undefined' && navigator.share && navigator.canShare?.({ files: [file] })) {
-    await navigator.share({
-      title: 'Climbing & Finger Training Log',
-      text: 'Save to iCloud Drive → training_tracker/inbox',
-      files: [file],
-    });
-    return 'shared';
+    try {
+      await navigator.share({
+        title: 'Climbing & Finger Training Log',
+        text: 'Save to iCloud Drive → training_tracker/inbox',
+        files: [file],
+      });
+      return 'shared';
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        return 'cancelled';
+      }
+      throw err;
+    }
   }
 
   const blob = new Blob([payload], { type: 'application/json' });

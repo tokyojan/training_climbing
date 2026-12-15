@@ -1,4 +1,5 @@
 import type { ProgramSession, ProgramWeek, SessionPillar } from '../types';
+import { computeIsoWeekCode, idbGet, idbSet } from './offlineStore';
 
 export interface ExerciseDetails {
   summary: string;
@@ -822,21 +823,242 @@ const OFFLINE_PROGRAM_KEY = 'climblog_offline_program_v3';
 
 export const DEFAULT_SEEDED_PROGRAM_WEEKS: ProgramWeek[] = [];
 
-export function loadOfflineProgram(): ProgramWeek[] {
+function localTodayIso(): string {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
+}
+
+function formatShortDateRange(startIso: string, endIso: string): string {
+  const s = new Date(`${startIso}T00:00:00Z`);
+  const e = new Date(`${endIso}T00:00:00Z`);
+  const sMon = s.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
+  const eMon = e.toLocaleString('en-US', { month: 'short', timeZone: 'UTC' });
+  const sDay = s.getUTCDate();
+  const eDay = e.getUTCDate();
+  return sMon === eMon ? `${sMon} ${sDay}–${eDay}` : `${sMon} ${sDay}–${eMon} ${eDay}`;
+}
+
+export function buildDefaultRollingProgramWeeks(refDateStr?: string): ProgramWeek[] {
+  const refIso = refDateStr || localTodayIso();
+  const ref = new Date(`${refIso}T00:00:00Z`);
+  const dayNum = ref.getUTCDay() || 7;
+  const currentMonIso = addDaysIso(refIso, 1 - dayNum);
+  const weeks: ProgramWeek[] = [];
+
+  for (let offset = -1; offset <= 4; offset++) {
+    const monIso = addDaysIso(currentMonIso, offset * 7);
+    const sunIso = addDaysIso(monIso, 6);
+    const weekCode = computeIsoWeekCode(monIso);
+    const isoWeekNum = Number(weekCode.slice(-2)) || 1;
+    const isDeload = isoWeekNum % 4 === 0 ? 1 : 0;
+    const phaseLabel = isDeload
+      ? 'De-load / Recovery'
+      : offset >= 3
+      ? 'Specificity & Redpoint'
+      : 'Aerobic Base & Power Endurance';
+
+    const tueDate = addDaysIso(monIso, 1);
+    const thuDate = addDaysIso(monIso, 3);
+    const sunDate = sunIso;
+
+    const sessions: ProgramSession[] = [
+      {
+        id: `prog-${weekCode}-tuesday`,
+        week_code: weekCode,
+        weekday: 'Tuesday',
+        iso_weekday: 2,
+        date: tueDate,
+        is_deload: isDeload,
+        session_type: 'Endurance',
+        drill_type: 'arc',
+        rope_mode: 'Auto-Belay',
+        target_dose: isDeload
+          ? 'De-load ARC: 2 sets × 15–20 min relaxed climbing (Pump ≤ 3/10).'
+          : 'ARC 2 sets × 20–24 min continuous easy climbing (keep Pump ≤ 3/10).',
+        prescription_summary: isDeload
+          ? 'De-load ARC: 2 sets × 15–20 min relaxed climbing (keep Pump ≤ 3/10).'
+          : 'ARC 2 sets × 20–24 min continuous easy climbing (keep Pump ≤ 3/10).',
+        stop_rule: 'Step to easier holds immediately if pump exceeds 3–4/10.',
+        technique_cue: 'Steady Breathing & Pace',
+        include_finger: 1,
+        finger_prescription: isDeload
+          ? 'Pickup Block 2×3 @ comfortable load (10mm Half Crimp)'
+          : 'Pickup Block 3×4 @ working load (10mm Half Crimp, RIR 1–2)',
+        finger_protocol: 'pickup_block',
+        finger_edge_mm: 10,
+        finger_sets: isDeload ? 2 : 3,
+        finger_reps: isDeload ? 3 : 4,
+        finger_weight_kg: null,
+        status: 'planned',
+      },
+      {
+        id: `prog-${weekCode}-thursday`,
+        week_code: weekCode,
+        weekday: 'Thursday',
+        iso_weekday: 4,
+        date: thuDate,
+        is_deload: isDeload,
+        session_type: isDeload ? 'Endurance' : 'Power Endurance',
+        drill_type: isDeload ? 'easy_mileage' : 'double_laps',
+        rope_mode: 'Lead',
+        target_dose: isDeload
+          ? 'De-load: 4–5 comfortable single routes (Pump ≤ 4/10, no double laps).'
+          : '2–3 Double-Lap sets on familiar routes (Lead or Top Rope, full 8–10 min rest).',
+        prescription_summary: isDeload
+          ? 'De-load: 4–5 comfortable single routes (Pump ≤ 4/10, no double laps).'
+          : '2–3 Double-Lap sets on familiar routes (Lead or Top Rope, full 8–10 min rest).',
+        stop_rule: isDeload
+          ? 'Leave the gym feeling fresh.'
+          : 'Stop adding sets if movement quality drops; keep full 8–10 min rests.',
+        technique_cue: 'Find the Rest / Relax Arms',
+        include_finger: 0,
+        finger_prescription: null,
+        finger_protocol: null,
+        finger_edge_mm: null,
+        finger_sets: null,
+        finger_reps: null,
+        finger_weight_kg: null,
+        status: 'planned',
+      },
+      {
+        id: `prog-${weekCode}-sunday`,
+        week_code: weekCode,
+        weekday: 'Sunday',
+        iso_weekday: 7,
+        date: sunDate,
+        is_deload: isDeload,
+        session_type: isDeload ? 'Endurance' : 'Strength',
+        drill_type: isDeload ? 'easy_mileage' : 'crux_projecting',
+        rope_mode: 'Outdoor Lead',
+        target_dose: isDeload
+          ? 'Easy outdoor or gym mileage; finish feeling fresher than you started.'
+          : 'Projecting day: 2–3 serious attempts with full 15–20 min rests; stop while sharp.',
+        prescription_summary: isDeload
+          ? 'Easy outdoor or gym mileage; finish feeling fresher than you started.'
+          : 'Projecting day: 2–3 serious attempts with full 15–20 min rests; stop while sharp.',
+        stop_rule: isDeload ? 'Keep pump ≤ 4/10.' : 'Protect freshness; never force an exhausted extra burn.',
+        technique_cue: 'Route Reading & Rest Map',
+        include_finger: 0,
+        finger_prescription: null,
+        finger_protocol: null,
+        finger_edge_mm: null,
+        finger_sets: null,
+        finger_reps: null,
+        finger_weight_kg: null,
+        status: 'planned',
+      },
+    ];
+
+    weeks.push({
+      week_code: weekCode,
+      date_range: formatShortDateRange(monIso, sunIso),
+      start_date: monIso,
+      phase_label: phaseLabel,
+      is_deload: isDeload,
+      week_notes: isDeload ? 'Scheduled recovery & absorption week' : '',
+      sessions,
+    });
+  }
+
+  return weeks;
+}
+
+function encodeBase64UrlUtf8(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64UrlUtf8(b64u: string): string {
+  const b64 = b64u.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+  const bin = atob(b64 + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+export function encodeProgramShareHash(weeks: ProgramWeek[]): string {
+  const curWk = computeIsoWeekCode(localTodayIso());
+  const upcoming = weeks.filter((w) => w.week_code >= curWk).slice(0, 4);
+  const compact = (upcoming.length > 0 ? upcoming : weeks.slice(-4)).map((w) => ({
+    ...w,
+    actual_climbing: undefined,
+    actual_finger: undefined,
+  }));
+  return `#plan=${encodeBase64UrlUtf8(JSON.stringify(compact))}`;
+}
+
+export function isCustomProgramLoaded(): boolean {
   try {
     const raw = localStorage.getItem(OFFLINE_PROGRAM_KEY);
-    if (!raw) return DEFAULT_SEEDED_PROGRAM_WEEKS;
+    if (!raw) return false;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-    if (parsed && Array.isArray(parsed.weeks) && parsed.weeks.length > 0) return parsed.weeks;
-    return DEFAULT_SEEDED_PROGRAM_WEEKS;
+    return parsed?.source === 'mac_sync';
   } catch {
-    return DEFAULT_SEEDED_PROGRAM_WEEKS;
+    return false;
   }
 }
 
-export function saveOfflineProgram(weeks: ProgramWeek[]): void {
-  localStorage.setItem(OFFLINE_PROGRAM_KEY, JSON.stringify({ updated_at: new Date().toISOString(), weeks }));
+export function loadOfflineProgram(): ProgramWeek[] {
+  try {
+    if (typeof window !== 'undefined' && window.location.hash.startsWith('#plan=')) {
+      const encoded = window.location.hash.slice(6);
+      const parsed = JSON.parse(decodeBase64UrlUtf8(encoded));
+      const hashWeeks: ProgramWeek[] | null = Array.isArray(parsed)
+        ? parsed
+        : parsed && Array.isArray(parsed.weeks)
+        ? parsed.weeks
+        : null;
+      if (hashWeeks && hashWeeks.length > 0) {
+        saveOfflineProgram(hashWeeks, 'mac_sync');
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        return hashWeeks;
+      }
+    }
+  } catch {
+    // ignore invalid hash
+  }
+
+  try {
+    const raw = localStorage.getItem(OFFLINE_PROGRAM_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const savedWeeks: ProgramWeek[] | null = Array.isArray(parsed)
+        ? parsed
+        : parsed && Array.isArray(parsed.weeks)
+        ? parsed.weeks
+        : null;
+      if (savedWeeks && savedWeeks.length > 0) {
+        const curWk = computeIsoWeekCode(localTodayIso());
+        if (savedWeeks.some((w) => w.week_code >= curWk)) {
+          return savedWeeks;
+        }
+      }
+    }
+  } catch {
+    // fall through
+  }
+
+  return buildDefaultRollingProgramWeeks();
+}
+
+export function saveOfflineProgram(weeks: ProgramWeek[], source: 'mac_sync' | 'default' = 'mac_sync'): void {
+  const payload = { updated_at: new Date().toISOString(), source, weeks };
+  localStorage.setItem(OFFLINE_PROGRAM_KEY, JSON.stringify(payload));
+  void idbSet(OFFLINE_PROGRAM_KEY, payload);
+}
+
+export async function initPersistentProgram(): Promise<ProgramWeek[] | null> {
+  if (isCustomProgramLoaded()) return null;
+  const cached = await idbGet<{ source?: string; weeks?: ProgramWeek[] }>(OFFLINE_PROGRAM_KEY);
+  if (cached && cached.source === 'mac_sync' && Array.isArray(cached.weeks) && cached.weeks.length > 0) {
+    localStorage.setItem(OFFLINE_PROGRAM_KEY, JSON.stringify(cached));
+    return cached.weeks;
+  }
+  return null;
 }
 
 export function findOfflineSuggestionForDate(weeks: ProgramWeek[], targetDate: string): {

@@ -6,18 +6,22 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
   Clock,
+  Copy,
   Dumbbell,
   FolderDown,
   Moon,
   Mountain,
   Pause,
+  Pencil,
   Play,
   RotateCcw,
   Share2,
   Shuffle,
   Trash2,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
@@ -27,18 +31,24 @@ import {
   findMethodMeta,
   findOfflineSuggestionForDate,
   FINGER_EXERCISE_CATALOG,
+  initPersistentProgram,
+  isCustomProgramLoaded,
   loadOfflineProgram,
   saveOfflineProgram,
   TECHNIQUE_CUES,
 } from '../lib/methodCatalog';
 import {
   addOfflineEntry,
+  buildExportPayloadJson,
   computeIsoWeekCode,
   deleteOfflineEntry,
   exportAndShareEntries,
+  initPersistentStorage,
   loadOfflineEntries,
   markAllSynced,
   PUMP_SCALE_REF,
+  updateOfflineEntry,
+  type OfflineClimbingEntry,
   type OfflineEntry,
   type OfflineFingerEntry,
 } from '../lib/offlineStore';
@@ -85,8 +95,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [tab, setTab] = useState<'climbing' | 'finger' | 'history'>('climbing');
   const [entries, setEntries] = useState<OfflineEntry[]>(() => loadOfflineEntries());
   const [programWeeks, setProgramWeeks] = useState<ProgramWeek[]>(() => loadOfflineProgram());
+  const [customPlanActive, setCustomPlanActive] = useState<boolean>(() => isCustomProgramLoaded());
   const [healthByDate, setHealthByDate] = useState<Record<string, DailyHealthRow>>({});
   const [toast, setToast] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const lastFinger = entries.find((e): e is OfflineFingerEntry => e.type === 'finger');
 
@@ -109,15 +122,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [fRirR, setFRirR] = useState<number>(1);
   const [fFeelingStrong, setFFeelingStrong] = useState<number>(3);
   const [fSleepOk, setFSleepOk] = useState<boolean | null>(true);
+  const [fManualSleepScore, setFManualSleepScore] = useState<string>('');
   const [fIsDeload, setFIsDeload] = useState<boolean>(false);
   const [fWarmupOk, setFWarmupOk] = useState<boolean>(true);
   const [fNotes, setFNotes] = useState<string>('');
   const [showFingerDetails, setShowFingerDetails] = useState<boolean>(false);
 
-  // Rest Countdown Timer
+  // Wall-clock Rest Countdown Timer + Screen Wake Lock
   const [timerSec, setTimerSec] = useState<number>(0);
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
   const timerRef = useRef<number | null>(null);
+  const timerEndAtRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
 
   // Climbing State
   const [cDate, setCDate] = useState(todayIso);
@@ -138,6 +154,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [cPump, setCPump] = useState<number>(5);
   const [cFeelingStrong, setCFeelingStrong] = useState<number>(3);
   const [cSleepOk, setCSleepOk] = useState<boolean | null>(true);
+  const [cManualSleepScore, setCManualSleepScore] = useState<string>('');
   const [cIsDeload, setCIsDeload] = useState<boolean>(false);
   const [cWarmupOk, setCWarmupOk] = useState<boolean>(true);
   const [cTechniqueCue, setCTechniqueCue] = useState<string>('No specific cue');
@@ -147,15 +164,27 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [cNotes, setCNotes] = useState<string>('');
   const [showMethodDetails, setShowMethodDetails] = useState<boolean>(false);
 
-  // Load live program & Watch sleep scores when running locally on Mac
+  // Hydrate persistent storage & load live program when running on Mac
   useEffect(() => {
-    if (!isStandalonePwa) {
+    void initPersistentStorage().then((restored) => {
+      if (restored && restored.length > 0) setEntries(restored);
+    });
+
+    if (isStandalonePwa) {
+      void initPersistentProgram().then((restoredProg) => {
+        if (restoredProg && restoredProg.length > 0) {
+          setProgramWeeks(restoredProg);
+          setCustomPlanActive(true);
+        }
+      });
+    } else {
       api
         .getProgram()
         .then((p) => {
           if (p.weeks && p.weeks.length > 0) {
             setProgramWeeks(p.weeks);
-            saveOfflineProgram(p.weeks);
+            saveOfflineProgram(p.weeks, 'mac_sync');
+            setCustomPlanActive(true);
           }
         })
         .catch(() => {});
@@ -180,23 +209,59 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     });
   }, [fSets]);
 
+  const releaseWakeLock = () => {
+    try {
+      void wakeLockRef.current?.release?.();
+    } catch {
+      // ignore
+    }
+    wakeLockRef.current = null;
+  };
+
   useEffect(() => {
     if (!timerRunning) {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      timerEndAtRef.current = null;
+      releaseWakeLock();
       return;
     }
-    timerRef.current = window.setInterval(() => {
-      setTimerSec((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          playBeep();
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+
+    if (!timerEndAtRef.current) {
+      timerEndAtRef.current = Date.now() + Math.max(1, timerSec) * 1000;
+    }
+
+    try {
+      const navWithWake = navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+      };
+      void navWithWake.wakeLock
+        ?.request?.('screen')
+        .then((sent) => {
+          wakeLockRef.current = sent;
+        })
+        .catch(() => {});
+    } catch {
+      // ignore
+    }
+
+    const syncRemaining = () => {
+      if (!timerEndAtRef.current) return;
+      const rem = Math.max(0, Math.ceil((timerEndAtRef.current - Date.now()) / 1000));
+      setTimerSec(rem);
+      if (rem <= 0) {
+        timerEndAtRef.current = null;
+        setTimerRunning(false);
+        releaseWakeLock();
+        playBeep();
+      }
+    };
+
+    timerRef.current = window.setInterval(syncRemaining, 250);
+    document.addEventListener('visibilitychange', syncRemaining);
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      document.removeEventListener('visibilitychange', syncRemaining);
+      releaseWakeLock();
     };
   }, [timerRunning]);
 
@@ -278,6 +343,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       const next = [...prev];
       next[idx] = !next[idx];
       if (next[idx]) {
+        timerEndAtRef.current = Date.now() + Math.max(1, fRestSec) * 1000;
         setTimerSec(fRestSec);
         setTimerRunning(true);
       }
@@ -287,13 +353,88 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
   const showToast = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), 4000);
+  };
+
+  const resolveWatchScore = (dateStr: string, manualStr: string): number | null => {
+    const watch = healthByDate[dateStr]?.sleep_score;
+    if (watch !== undefined && watch !== null) return watch;
+    if (!manualStr.trim()) return null;
+    const n = Number(manualStr);
+    return Number.isFinite(n) && n >= 0 && n <= 100 ? Math.round(n) : null;
+  };
+
+  const handleLoadEntryForEdit = (entry: OfflineEntry) => {
+    setEditingId(entry.id);
+    if (entry.type === 'finger') {
+      setFDate(entry.date);
+      setFProto(entry.protocol_type);
+      setFGrip(entry.grip_type);
+      setFEdge(entry.edge_mm);
+      setFWeight(entry.weight_kg);
+      setFSets(entry.sets);
+      setFReps(entry.reps);
+      setFHoldSec(entry.hold_sec);
+      setFRestSec(entry.rest_sec);
+      setFRirL(entry.rir_left ?? 1);
+      setFRirR(entry.rir_right ?? 1);
+      setFFeelingStrong(entry.feeling_strong);
+      setFSleepOk(entry.sleep_ok);
+      setFManualSleepScore(entry.watch_sleep_score != null ? String(entry.watch_sleep_score) : '');
+      setFIsDeload(entry.is_deload);
+      setFWarmupOk(entry.warmup_ok);
+      setFNotes(entry.notes);
+      setTab('finger');
+    } else {
+      setCDate(entry.date);
+      setCType(entry.session_type);
+      setCDrill(entry.drill_type);
+      setCRopeMode(entry.rope_mode);
+      setCWallAngle(entry.wall_angle);
+      setCSessionEnding(entry.session_ending);
+      setCLocation(entry.location_style);
+      setCDuration(entry.duration_min);
+      if (entry.arc_minutes && entry.sets_count) {
+        setCArcSets(entry.sets_count);
+        setCArcMinPerSet(Math.max(1, Math.round(entry.arc_minutes / entry.sets_count)));
+      }
+      if (entry.sets_count) setCSetsCount(entry.sets_count);
+      if (entry.rest_min !== null) setCRestMin(entry.rest_min);
+      setCGreenHold(entry.green_circuit_max_hold != null ? String(entry.green_circuit_max_hold) : '');
+      setCGrades(entry.grades_summary);
+      setCRpe(entry.rpe);
+      setCPump(entry.peak_pump);
+      setCFeelingStrong(entry.feeling_strong);
+      setCSleepOk(entry.sleep_ok);
+      setCManualSleepScore(entry.watch_sleep_score != null ? String(entry.watch_sleep_score) : '');
+      setCIsDeload(entry.is_deload);
+      setCWarmupOk(entry.warmup_ok);
+      setCTechniqueCue(entry.technique_cue || 'No specific cue');
+      setCAdherence(entry.adherence_status);
+      setCChangedMode(entry.adherence_status === 'changed');
+      setCDeviationReason(entry.deviation_reason || '');
+      setCNotes(entry.notes);
+      setTab('climbing');
+    }
+    showToast('Loaded saved workout for editing.');
   };
 
   const handleSaveFinger = async () => {
-    const watchScore = healthByDate[fDate]?.sleep_score ?? null;
+    const watchScore = resolveWatchScore(fDate, fManualSleepScore);
+    const doneCount = completedSets.filter(Boolean).length;
+    const isCompleted = doneCount === 0 || doneCount === completedSets.length;
+    const rawNote = fNotes.trim();
+    const partialMsg = !isCompleted ? `${doneCount}/${fSets} sets completed` : '';
+    const finalNotes =
+      partialMsg && !rawNote.includes('sets completed')
+        ? rawNote
+          ? `${partialMsg}. ${rawNote}`
+          : partialMsg
+        : rawNote;
+
+    const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
     const entry: OfflineFingerEntry = {
-      id: `f-${Date.now()}`,
+      id: editingId || `f-${Date.now()}`,
       type: 'finger',
       date: fDate,
       week_code: computeIsoWeekCode(fDate),
@@ -313,13 +454,15 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       is_deload: fIsDeload,
       warmup_ok: fWarmupOk,
       adherence_status: cAdherence,
-      completed: completedSets.some(Boolean) || true,
-      notes: fNotes.trim(),
+      completed: isCompleted,
+      notes: finalNotes,
       synced: false,
-      created_at: new Date().toISOString(),
+      created_at: prevEntry?.created_at || new Date().toISOString(),
     };
-    const updated = addOfflineEntry(entry);
+    const wasEditing = Boolean(editingId);
+    const updated = wasEditing ? updateOfflineEntry(entry) : addOfflineEntry(entry);
     setEntries(updated);
+    setEditingId(null);
     setFNotes('');
     setCompletedSets(Array(fSets).fill(false));
 
@@ -328,20 +471,26 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         await api.createFinger(entry as unknown as Record<string, unknown>);
         setEntries(markAllSynced());
         if (onDirectSaved) await onDirectSaved();
-        showToast('Finger workout saved to Mac database!');
+        showToast(wasEditing ? 'Finger workout updated in Mac DB!' : 'Finger workout saved to Mac database!');
         return;
       } catch {
         // fallback offline
       }
     }
-    showToast('Saved offline on phone! Tap "Sync to Mac" when ready.');
+    showToast(wasEditing ? 'Updated workout on phone! Tap Sync when ready.' : 'Saved offline on phone! Tap Sync when ready.');
   };
 
   const handleSaveClimbing = async () => {
     const arcTotal = activeMethodMeta.showArcSets ? cArcSets * cArcMinPerSet : null;
-    const watchScore = healthByDate[cDate]?.sleep_score ?? null;
-    const entry: OfflineEntry = {
-      id: `c-${Date.now()}`,
+    const setsToSave = activeMethodMeta.showArcSets
+      ? cArcSets
+      : activeMethodMeta.showSetsRest
+      ? cSetsCount
+      : null;
+    const watchScore = resolveWatchScore(cDate, cManualSleepScore);
+    const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
+    const entry: OfflineClimbingEntry = {
+      id: editingId || `c-${Date.now()}`,
       type: 'climbing',
       date: cDate,
       week_code: computeIsoWeekCode(cDate),
@@ -352,7 +501,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       session_ending: cSessionEnding,
       location_style: cLocation.trim() || cRopeMode,
       duration_min: cDuration,
-      sets_count: activeMethodMeta.showSetsRest ? cSetsCount : null,
+      sets_count: setsToSave,
       rest_min: activeMethodMeta.showSetsRest ? cRestMin : null,
       rpe: cRpe,
       peak_pump: cPump,
@@ -369,10 +518,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       grades_summary: cGrades.trim(),
       notes: cNotes.trim(),
       synced: false,
-      created_at: new Date().toISOString(),
+      created_at: prevEntry?.created_at || new Date().toISOString(),
     };
-    const updated = addOfflineEntry(entry);
+    const wasEditing = Boolean(editingId);
+    const updated = wasEditing ? updateOfflineEntry(entry) : addOfflineEntry(entry);
     setEntries(updated);
+    setEditingId(null);
     setCNotes('');
     setCGreenHold('');
 
@@ -381,13 +532,13 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         await api.createClimbing(entry as unknown as Record<string, unknown>);
         setEntries(markAllSynced());
         if (onDirectSaved) await onDirectSaved();
-        showToast('Climbing workout saved to Mac database!');
+        showToast(wasEditing ? 'Climbing workout updated in Mac DB!' : 'Climbing workout saved to Mac database!');
         return;
       } catch {
         // fallback offline
       }
     }
-    showToast('Saved offline on phone! Tap "Sync to Mac" when ready.');
+    showToast(wasEditing ? 'Updated workout on phone! Tap Sync when ready.' : 'Saved offline on phone! Tap Sync when ready.');
   };
 
   const handleShareToMac = async () => {
@@ -397,14 +548,32 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     }
     try {
       const mode = await exportAndShareEntries(entries);
+      if (mode === 'cancelled') {
+        showToast('Share cancelled — logs remain safely stored on phone.');
+        return;
+      }
       setEntries(markAllSynced());
       showToast(
         mode === 'shared'
-          ? 'Save the file to iCloud Drive → training_tracker/inbox'
-          : 'Downloaded gym-log JSON! Drop into data/inbox/ on your Mac.'
+          ? 'Saved/Shared! Put the JSON in iCloud Drive → training_tracker/inbox'
+          : 'Downloaded timestamped gym-log JSON! Drop into data/inbox/ on Mac.'
       );
     } catch (e) {
-      showToast(`Export cancelled or failed: ${e instanceof Error ? e.message : String(e)}`);
+      showToast(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const handleCopyLogsJson = async () => {
+    if (entries.length === 0) {
+      showToast('No logged sessions yet to copy.');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(buildExportPayloadJson(entries));
+      setEntries(markAllSynced());
+      showToast('Copied all logs JSON to Clipboard! On Mac: Sync / Inbox → Paste Phone JSON.');
+    } catch {
+      showToast('Clipboard permission denied — use Sync / Share button instead.');
     }
   };
 
@@ -416,11 +585,34 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       const weeks = Array.isArray(parsed) ? parsed : parsed.weeks;
       if (Array.isArray(weeks) && weeks.length > 0) {
         setProgramWeeks(weeks);
-        saveOfflineProgram(weeks);
-        showToast(`Imported ${weeks.length} program weeks onto this phone!`);
+        saveOfflineProgram(weeks, 'mac_sync');
+        setCustomPlanActive(true);
+        showToast(`Loaded ${weeks.length} custom program weeks onto this phone!`);
       }
     } catch {
       showToast('Invalid program JSON file.');
+    }
+  };
+
+  const handlePastePlanFromClipboard = async () => {
+    try {
+      const txt = await navigator.clipboard.readText();
+      if (!txt || (!txt.trim().startsWith('{') && !txt.trim().startsWith('['))) {
+        showToast('Clipboard has no plan JSON. Copy Plan from Mac first.');
+        return;
+      }
+      const parsed = JSON.parse(txt);
+      const weeks = Array.isArray(parsed) ? parsed : parsed.weeks;
+      if (Array.isArray(weeks) && weeks.length > 0 && weeks[0]?.week_code) {
+        setProgramWeeks(weeks);
+        saveOfflineProgram(weeks, 'mac_sync');
+        setCustomPlanActive(true);
+        showToast(`Pasted ${weeks.length} program weeks from Mac!`);
+      } else {
+        showToast('Clipboard JSON is not a valid program plan.');
+      }
+    } catch {
+      showToast('Could not read clipboard — use Plan file import instead.');
     }
   };
 
@@ -445,7 +637,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
   const renderSleepSelector = (
     sleepOk: boolean | null,
-    setSleepOk: (v: boolean) => void
+    setSleepOk: (v: boolean) => void,
+    manualScore: string,
+    setManualScore: (v: string) => void
   ) => (
     <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -458,12 +652,26 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             Watch Sleep Score: {activeWatchDay.sleep_score}/100 (
             {((activeWatchDay.sleep_total_min || 0) / 60).toFixed(1)}h)
           </span>
-        ) : null}
+        ) : (
+          <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <span>Sleep Score:</span>
+            <input
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={100}
+              placeholder="—"
+              value={manualScore}
+              onChange={(e) => setManualScore(e.target.value)}
+              className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-white"
+            />
+          </label>
+        )}
       </div>
       <div className="grid grid-cols-2 gap-2">
         <button
           onClick={() => setSleepOk(true)}
-          className={`rounded-xl border py-2 font-semibold transition ${
+          className={`min-h-[44px] rounded-xl border py-2 font-semibold transition ${
             sleepOk === true
               ? 'border-sky-400 bg-sky-500/20 text-sky-200'
               : 'border-slate-800 bg-slate-900 text-slate-400'
@@ -473,7 +681,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         </button>
         <button
           onClick={() => setSleepOk(false)}
-          className={`rounded-xl border py-2 font-semibold transition ${
+          className={`min-h-[44px] rounded-xl border py-2 font-semibold transition ${
             sleepOk === false
               ? 'border-orange-400 bg-orange-500/20 text-orange-200'
               : 'border-slate-800 bg-slate-900 text-slate-400'
@@ -486,50 +694,72 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   );
 
   return (
-    <div className="mx-auto max-w-md pb-16">
+    <div className="mx-auto max-w-md pb-8">
       {/* Top Sync Strip */}
-      <div className="mb-3 flex items-center justify-between gap-2 rounded-2xl border border-slate-800 bg-[#111827] p-3">
-        <div>
-          <div className="text-sm font-bold text-white">ClimbLog Mobile</div>
-          <div className="text-[11px] text-slate-400">
-            {unsyncedCount > 0 ? (
-              <span className="font-medium text-amber-300">{unsyncedCount} unsynced log(s)</span>
-            ) : (
-              <span className="text-emerald-400">All {entries.length} logs synced</span>
-            )}
+      <div className="mb-3 rounded-2xl border border-slate-800 bg-[#111827] p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-sm font-bold text-white">ClimbLog Mobile</div>
+            <div className="text-[11px] text-slate-400">
+              {unsyncedCount > 0 ? (
+                <span className="font-medium text-amber-300">{unsyncedCount} unsynced log(s)</span>
+              ) : (
+                <span className="text-emerald-400">All {entries.length} logs saved & synced</span>
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handleCopyLogsJson}
+              title="Copy logs JSON for Mac Paste"
+              className="flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 active:scale-95"
+            >
+              <Copy className="h-3.5 w-3.5 text-cyan-300" />
+              Copy JSON
+            </button>
+            <button
+              onClick={handleShareToMac}
+              className="flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white active:scale-95"
+            >
+              {isStandalonePwa ? <Share2 className="h-3.5 w-3.5" /> : <UploadCloud className="h-3.5 w-3.5" />}
+              Sync
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
-          <label
-            title="Import updated program-plan.json from iCloud Drive"
-            className="flex cursor-pointer items-center gap-1 rounded-xl border border-slate-700 bg-slate-800 px-2.5 py-2 text-[11px] font-medium text-slate-200"
-          >
-            <FolderDown className="h-3.5 w-3.5 text-cyan-400" />
-            Plan
-            <input
-              type="file"
-              accept=".json"
-              className="hidden"
-              onChange={(e) => handleImportProgramFile(e.target.files)}
-            />
-          </label>
-          <button
-            onClick={handleShareToMac}
-            className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white active:scale-95"
-          >
-            {isStandalonePwa ? <Share2 className="h-3.5 w-3.5" /> : <UploadCloud className="h-3.5 w-3.5" />}
-            Sync to Mac
-          </button>
+
+        <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px]">
+          <span className="text-slate-400">
+            Program:{' '}
+            <strong className={customPlanActive ? 'text-cyan-300' : 'text-emerald-300'}>
+              {customPlanActive ? 'Custom Mac Plan' : 'Default 3-Pillar Plan'}
+            </strong>
+          </span>
+          <div className="flex items-center gap-1.5">
+            <button
+              onClick={handlePastePlanFromClipboard}
+              className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-cyan-300 active:scale-95"
+            >
+              <ClipboardPaste className="h-3 w-3" />
+              Paste Plan
+            </button>
+            <label
+              title="Import updated program-plan.json from iCloud Drive"
+              className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 active:scale-95"
+            >
+              <FolderDown className="h-3 w-3 text-emerald-400" />
+              File
+              <input
+                type="file"
+                accept=".json"
+                className="hidden"
+                onChange={(e) => handleImportProgramFile(e.target.files)}
+              />
+            </label>
+          </div>
         </div>
       </div>
 
-      {/* Program Suggestion Banner */}
-      {tab !== 'history' && !suggestion.week && !suggestion.exact && isStandalonePwa && (
-        <div className="mb-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-3 text-xs text-slate-400">
-          No local program imported yet. Tap <strong className="text-cyan-300">Plan</strong> above to load{' '}
-          <code>program-plan.json</code> from your Mac, or log any workout directly below.
-        </div>
-      )}
+      {/* Program Suggestion Banner (always populated) */}
       {tab !== 'history' && (suggestion.week || suggestion.exact) && (
         <div className="mb-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/5 p-3 text-xs">
           <div className="flex items-center justify-between gap-2">
@@ -558,7 +788,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               <div className="flex gap-2">
                 <button
                   onClick={() => applyProgramSession(suggestion.exact!)}
-                  className="flex-1 rounded-xl bg-emerald-600 py-1.5 font-semibold text-white active:scale-95"
+                  className="min-h-[40px] flex-1 rounded-xl bg-emerald-600 py-1.5 font-semibold text-white active:scale-95"
                 >
                   Load Today's Plan
                 </button>
@@ -567,7 +797,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                     setCChangedMode(true);
                     setCAdherence('changed');
                   }}
-                  className="flex items-center justify-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-300"
+                  className="flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-300"
                 >
                   <Shuffle className="h-3 w-3" />
                   Do Different
@@ -584,7 +814,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                   <button
                     key={ps.id}
                     onClick={() => applyProgramSession(ps)}
-                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500"
+                    className="min-h-[36px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500"
                   >
                     {ps.weekday.slice(0, 3)}: {ps.session_type}
                   </button>
@@ -592,6 +822,22 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {editingId && (
+        <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-200">
+          <span className="font-medium">Editing saved workout — save to update in place</span>
+          <button
+            onClick={() => {
+              setEditingId(null);
+              showToast('Edit cancelled.');
+            }}
+            className="flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
+          >
+            <X className="h-3 w-3" />
+            Cancel
+          </button>
         </div>
       )}
 
@@ -811,18 +1057,20 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                   <label className="text-[11px] text-slate-400">Sets</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     value={cArcSets}
                     onChange={(e) => setCArcSets(Math.max(1, Number(e.target.value)))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
                   />
                 </div>
                 <div>
                   <label className="text-[11px] text-slate-400">Minutes per set</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     value={cArcMinPerSet}
                     onChange={(e) => setCArcMinPerSet(Math.max(1, Number(e.target.value)))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
                   />
                 </div>
               </>
@@ -834,18 +1082,20 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                   <label className="text-[11px] text-slate-400">Sets / Tries</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     value={cSetsCount}
                     onChange={(e) => setCSetsCount(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
                   />
                 </div>
                 <div>
                   <label className="text-[11px] text-slate-400">Rest (min)</label>
                   <input
                     type="number"
+                    inputMode="decimal"
                     value={cRestMin}
                     onChange={(e) => setCRestMin(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
                   />
                 </div>
               </>
@@ -856,10 +1106,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 <label className="text-[11px] text-slate-400">Max Hold #</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   placeholder="42"
                   value={cGreenHold}
                   onChange={(e) => setCGreenHold(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
                 />
               </div>
             )}
@@ -868,9 +1119,10 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               <label className="text-[11px] text-slate-400">Total time (min)</label>
               <input
                 type="number"
+                inputMode="numeric"
                 value={cDuration}
                 onChange={(e) => setCDuration(Number(e.target.value))}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
               />
             </div>
 
@@ -881,13 +1133,13 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 placeholder="e.g. 6b+, 5.11b · Local Crag"
                 value={cGrades}
                 onChange={(e) => setCGrades(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
               />
             </div>
           </div>
 
           {/* Sleep OK / NOK */}
-          {renderSleepSelector(cSleepOk, setCSleepOk)}
+          {renderSleepSelector(cSleepOk, setCSleepOk, cManualSleepScore, setCManualSleepScore)}
 
           {/* Feeling Strong (1–5) */}
           <div>
@@ -902,7 +1154,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 <button
                   key={f.level}
                   onClick={() => setCFeelingStrong(f.level)}
-                  className={`rounded-xl border py-2 text-xs font-bold transition ${feelingButtonStyle(
+                  className={`min-h-[44px] rounded-xl border py-2 text-xs font-bold transition ${feelingButtonStyle(
                     f.level,
                     cFeelingStrong
                   )}`}
@@ -914,18 +1166,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
           </div>
 
-          {/* RPE 1-10 */}
+          {/* RPE 1-10 (2 rows x 5 thumb-sized targets for iPhone 18 Pro) */}
           <div>
             <div className="flex justify-between text-xs">
               <span className="text-slate-400">Effort (RPE 1–10)</span>
               <span className="font-bold text-amber-300">{cRpe} / 10</span>
             </div>
-            <div className="mt-1.5 grid grid-cols-10 gap-1">
+            <div className="mt-1.5 grid grid-cols-5 gap-1.5">
               {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
                 <button
                   key={v}
                   onClick={() => setCRpe(v)}
-                  className={`rounded-lg py-2 text-xs font-bold ${
+                  className={`min-h-[44px] rounded-xl py-2 text-xs font-bold ${
                     cRpe === v ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-400'
                   }`}
                 >
@@ -935,7 +1187,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
           </div>
 
-          {/* Peak Pump 1-10 */}
+          {/* Peak Pump 1-10 (2 rows x 5 thumb-sized targets for iPhone 18 Pro) */}
           <div>
             <div className="flex justify-between text-xs">
               <span className="text-slate-400">Peak Pump (1–10)</span>
@@ -943,12 +1195,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 {cPump}/10 · {pumpInfo?.meaning}
               </span>
             </div>
-            <div className="mt-1.5 grid grid-cols-10 gap-1">
+            <div className="mt-1.5 grid grid-cols-5 gap-1.5">
               {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => (
                 <button
                   key={v}
                   onClick={() => setCPump(v)}
-                  className={`rounded-lg py-2 text-xs font-bold ${
+                  className={`min-h-[44px] rounded-xl py-2 text-xs font-bold ${
                     cPump === v ? 'bg-rose-500 text-white' : 'bg-slate-900 text-slate-400'
                   }`}
                 >
@@ -1020,9 +1272,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
           <button
             onClick={handleSaveClimbing}
-            className="w-full rounded-xl bg-emerald-500 py-3 text-sm font-bold text-slate-950 active:scale-[0.99]"
+            className="min-h-[48px] w-full rounded-xl bg-emerald-500 py-3 text-sm font-bold text-slate-950 active:scale-[0.99]"
           >
-            Save {cType} Workout
+            {editingId ? `Update ${cType} Workout` : `Save ${cType} Workout`}
           </button>
         </div>
       )}
@@ -1135,34 +1387,47 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3">
-            <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
               <span>Weight (kg) — negative = pulley help</span>
-              <span className="font-mono text-lg font-bold text-amber-300">{fWeight} kg</span>
+              <div className="flex items-center gap-1">
+                <input
+                  type="number"
+                  step={0.5}
+                  inputMode="decimal"
+                  value={fWeight}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (Number.isFinite(v)) setFWeight(v);
+                  }}
+                  className="w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-right font-mono font-bold text-amber-300"
+                />
+                <span className="font-mono text-xs text-amber-300">kg</span>
+              </div>
             </div>
             <div className="mt-2 grid grid-cols-4 gap-2 text-xs font-semibold">
-              <button onClick={() => setFWeight((w) => Number((w - 2.5).toFixed(1)))} className="rounded-lg bg-slate-800 py-2 text-slate-200">-2.5</button>
-              <button onClick={() => setFWeight((w) => Number((w - 0.5).toFixed(1)))} className="rounded-lg bg-slate-800 py-2 text-slate-200">-0.5</button>
-              <button onClick={() => setFWeight((w) => Number((w + 0.5).toFixed(1)))} className="rounded-lg bg-slate-800 py-2 text-slate-200">+0.5</button>
-              <button onClick={() => setFWeight((w) => Number((w + 2.5).toFixed(1)))} className="rounded-lg bg-slate-800 py-2 text-slate-200">+2.5</button>
+              <button onClick={() => setFWeight((w) => Number((w - 2.5).toFixed(1)))} className="min-h-[42px] rounded-lg bg-slate-800 py-2 text-slate-200">-2.5</button>
+              <button onClick={() => setFWeight((w) => Number((w - 0.5).toFixed(1)))} className="min-h-[42px] rounded-lg bg-slate-800 py-2 text-slate-200">-0.5</button>
+              <button onClick={() => setFWeight((w) => Number((w + 0.5).toFixed(1)))} className="min-h-[42px] rounded-lg bg-slate-800 py-2 text-slate-200">+0.5</button>
+              <button onClick={() => setFWeight((w) => Number((w + 2.5).toFixed(1)))} className="min-h-[42px] rounded-lg bg-slate-800 py-2 text-slate-200">+2.5</button>
             </div>
           </div>
 
           <div className="grid grid-cols-4 gap-2 text-center text-xs">
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-2">
               <div className="text-[10px] text-slate-400">Sets</div>
-              <input type="number" value={fSets} onChange={(e) => setFSets(Math.max(1, Number(e.target.value)))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
+              <input type="number" inputMode="numeric" value={fSets} onChange={(e) => setFSets(Math.max(1, Number(e.target.value)))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-2">
               <div className="text-[10px] text-slate-400">Reps</div>
-              <input type="number" value={fReps} onChange={(e) => setFReps(Math.max(1, Number(e.target.value)))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
+              <input type="number" inputMode="numeric" value={fReps} onChange={(e) => setFReps(Math.max(1, Number(e.target.value)))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-2">
               <div className="text-[10px] text-slate-400">Hold(s)</div>
-              <input type="number" value={fHoldSec} onChange={(e) => setFHoldSec(Number(e.target.value))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
+              <input type="number" inputMode="decimal" value={fHoldSec} onChange={(e) => setFHoldSec(Number(e.target.value))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-950 p-2">
               <div className="text-[10px] text-slate-400">Rest(s)</div>
-              <input type="number" step={30} value={fRestSec} onChange={(e) => setFRestSec(Number(e.target.value))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
+              <input type="number" inputMode="numeric" step={30} value={fRestSec} onChange={(e) => setFRestSec(Number(e.target.value))} className="mt-1 w-full bg-transparent text-center font-mono text-sm font-bold text-white focus:outline-none" />
             </div>
           </div>
 
@@ -1172,15 +1437,28 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               <div className="flex items-center gap-2 font-mono text-sm font-bold text-cyan-300">
                 <Clock className="h-4 w-4" />
                 {fmtTimer(timerSec)}
-                <button onClick={() => setTimerRunning((r) => !r)} className="rounded bg-slate-800 p-1 text-slate-200">
+                <button
+                  onClick={() => {
+                    if (timerRunning) {
+                      setTimerRunning(false);
+                    } else {
+                      const nextSec = timerSec > 0 ? timerSec : fRestSec;
+                      timerEndAtRef.current = Date.now() + Math.max(1, nextSec) * 1000;
+                      setTimerSec(nextSec);
+                      setTimerRunning(true);
+                    }
+                  }}
+                  className="rounded bg-slate-800 p-1.5 text-slate-200"
+                >
                   {timerRunning ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
                 </button>
                 <button
                   onClick={() => {
+                    timerEndAtRef.current = null;
                     setTimerRunning(false);
                     setTimerSec(fRestSec);
                   }}
-                  className="rounded bg-slate-800 p-1 text-slate-200"
+                  className="rounded bg-slate-800 p-1.5 text-slate-200"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
                 </button>
@@ -1225,7 +1503,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </div>
 
           {/* Sleep OK / NOK */}
-          {renderSleepSelector(fSleepOk, setFSleepOk)}
+          {renderSleepSelector(fSleepOk, setFSleepOk, fManualSleepScore, setFManualSleepScore)}
 
           {/* Feeling Strong (1–5) */}
           <div>
@@ -1273,9 +1551,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
           <button
             onClick={handleSaveFinger}
-            className="w-full rounded-xl bg-amber-500 py-3 text-sm font-bold text-slate-950 active:scale-[0.99]"
+            className="min-h-[48px] w-full rounded-xl bg-amber-500 py-3 text-sm font-bold text-slate-950 active:scale-[0.99]"
           >
-            Save Finger Workout
+            {editingId ? 'Update Finger Workout' : 'Save Finger Workout'}
           </button>
         </div>
       )}
@@ -1314,11 +1592,37 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                       {e.synced ? 'Synced' : 'Pending'}
                     </span>
                     <button
-                      onClick={() => setEntries(deleteOfflineEntry(e.id))}
-                      className="text-slate-500 hover:text-rose-400"
+                      onClick={() => handleLoadEntryForEdit(e)}
+                      title="Edit saved workout"
+                      className="rounded-lg bg-slate-800 p-1.5 text-slate-300 hover:text-white"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Pencil className="h-3.5 w-3.5" />
                     </button>
+                    {confirmDeleteId === e.id ? (
+                      <button
+                        onClick={() => {
+                          setEntries(deleteOfflineEntry(e.id));
+                          setConfirmDeleteId(null);
+                          showToast('Deleted workout.');
+                        }}
+                        className="rounded-lg bg-rose-600 px-2 py-1 text-[10px] font-bold text-white"
+                      >
+                        Confirm?
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setConfirmDeleteId(e.id);
+                          setTimeout(() => {
+                            setConfirmDeleteId((cur) => (cur === e.id ? null : cur));
+                          }, 3500);
+                        }}
+                        title="Delete workout"
+                        className="rounded-lg bg-slate-800 p-1.5 text-slate-400 hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
                 <div className="mt-1.5 text-slate-300">

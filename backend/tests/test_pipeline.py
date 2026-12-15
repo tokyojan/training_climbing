@@ -137,6 +137,44 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         ps_tue = conn.execute("SELECT status FROM program_sessions WHERE date = '2026-12-15'").fetchone()
         assert ps_tue is not None and ps_tue["status"] == "modified"
 
+        # Verify editing same phone entry ID updates in place without duplicating & preserves empty-note summary
+        pwa_edit = {
+            "entries": [
+                {
+                    "id": "v3-climb-edit-empty",
+                    "type": "climbing",
+                    "date": "2026-12-16",
+                    "session_type": "Power Endurance",
+                    "drill_type": "double_laps",
+                    "rope_mode": "Top Rope",
+                    "wall_angle": "Overhang (10–30°)",
+                    "session_ending": "Stopped while sharp",
+                    "sets_count": 3,
+                    "rest_min": 9,
+                    "rpe": 7,
+                    "peak_pump": 6,
+                    "feeling_strong": 4,
+                    "sleep_ok": True,
+                    "watch_sleep_score": 87,
+                    "notes": "",
+                }
+            ]
+        }
+        _, e1_c = parse_pwa_payload(pwa_edit)
+        upsert_climbing_sessions(conn, e1_c)
+        pwa_edit["entries"][0]["rpe"] = 8
+        _, e2_c = parse_pwa_payload(pwa_edit)
+        upsert_climbing_sessions(conn, e2_c)
+        edited_rows = conn.execute(
+            "SELECT rpe, sets_count, watch_sleep_score, raw_notes FROM climbing_sessions WHERE external_id = 'pwa-v3-climb-edit-empty'"
+        ).fetchall()
+        assert len(edited_rows) == 1
+        assert edited_rows[0]["rpe"] == 8
+        assert edited_rows[0]["sets_count"] == 3
+        assert edited_rows[0]["watch_sleep_score"] == 87
+        assert "3 sets" in edited_rows[0]["raw_notes"]
+        assert "Overhang" in edited_rows[0]["raw_notes"]
+
         # 6. Verify Program Adaptation preview -> apply -> undo
         preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
         assert preview["proposed_weeks"]
@@ -241,3 +279,11 @@ def test_privacy_and_security_hardening() -> None:
             if blocked_re.search(txt):
                 hits.append(str(p.relative_to(PROJECT_ROOT)))
     assert hits == [], f"Privacy/book strings found in: {hits}"
+
+    # Verify iPhone 18 Pro PWA assets built into docs/
+    docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
+    assert "climblog-pwa-v4" in docs_sw
+    assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
+    docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
+    assert "viewport-fit=cover" in docs_html
+    assert "apple-touch-icon.png" in docs_html

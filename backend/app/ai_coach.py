@@ -292,9 +292,17 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         gc = f" | CircuitBenchmarkMaxHold=#{c['green_circuit_max_hold']}" if c["green_circuit_max_hold"] else ""
         dl = " [DE-LOAD]" if c.get("is_deload") else ""
         slp_s = f" WatchSleep={c.get('watch_sleep_score')}/100" if c.get("watch_sleep_score") else ""
+        slp_ok = f" Sleep={'OK' if c.get('sleep_ok') == 1 else ('NOK' if c.get('sleep_ok') == 0 else '?')}" if c.get("sleep_ok") is not None else ""
+        angle = f" Angle={c['wall_angle']}" if c.get("wall_angle") else ""
+        ending = f" Ended={c['session_ending']}" if c.get("session_ending") else ""
+        dose_sr = (
+            f" Sets={c['sets_count']}xRest={c['rest_min']}m"
+            if c.get("sets_count") is not None and c.get("rest_min") is not None
+            else (f" Sets={c['sets_count']}" if c.get("sets_count") is not None else "")
+        )
         lines.append(
             f"- {c['date']} ({c['week_code']} {c['weekday']}){dl}: {c.get('session_type')} / {c.get('drill_type')} ({c.get('rope_mode')}) | "
-            f"FeelStrong={c.get('feeling_strong')}/5{slp_s} RPE={c['rpe']} Pump={c['peak_pump']} Grades=[{c['grades_summary']}]{gc}{watch_info}\n"
+            f"FeelStrong={c.get('feeling_strong')}/5{slp_ok}{slp_s} RPE={c['rpe']} Pump={c['peak_pump']}{angle}{dose_sr}{ending} Grades=[{c['grades_summary']}]{gc}{watch_info}\n"
             f"  Summary: {c['raw_notes'][:note_max]}"
         )
 

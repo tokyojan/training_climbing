@@ -3,12 +3,93 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from app.knowledge_base import DRILL_BY_ID
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str) and not val.strip():
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _opt_int(val: Any) -> int | None:
+    num = _opt_float(val)
+    return int(round(num)) if num is not None else None
+
+
+def _format_structured_finger_notes(item: dict[str, Any]) -> str:
+    raw = str(item.get("notes") or "").strip()
+    if raw.startswith("["):
+        return raw
+    parts: list[str] = []
+    proto = str(item.get("protocol_type") or "").strip()
+    if proto:
+        parts.append(proto.replace("_", " "))
+    edge = _opt_float(item.get("edge_mm"))
+    grip = str(item.get("grip_type") or "").strip()
+    if edge is not None or grip:
+        parts.append(f"{edge:g}mm {grip}".strip() if edge is not None else grip)
+    sets = _opt_int(item.get("sets"))
+    reps = _opt_int(item.get("reps"))
+    wt = _opt_float(item.get("weight_kg"))
+    if sets is not None and reps is not None:
+        sr = f"{sets}×{reps}"
+        if wt is not None:
+            sr += f" @ {wt:g}kg"
+        parts.append(sr)
+    if not parts:
+        return raw
+    prefix = f"[{' · '.join(parts)}]"
+    return f"{prefix} {raw}" if raw else prefix
+
+
+def _format_structured_climbing_notes(item: dict[str, Any], drill_label: str) -> str:
+    raw = str(item.get("notes") or "").strip()
+    if raw.startswith("["):
+        return raw
+    parts: list[str] = []
+    if drill_label:
+        parts.append(drill_label)
+    sets_count = _opt_int(item.get("sets_count"))
+    rest_min = _opt_float(item.get("rest_min"))
+    arc_minutes = _opt_float(item.get("arc_minutes"))
+    if sets_count is not None:
+        s_txt = f"{sets_count} sets"
+        if rest_min is not None:
+            s_txt += f" · {rest_min:g}m rest"
+        parts.append(s_txt)
+    elif rest_min is not None:
+        parts.append(f"{rest_min:g}m rest")
+    if arc_minutes is not None:
+        parts.append(f"ARC {arc_minutes:g}m")
+    wall_angle = str(item.get("wall_angle") or "").strip()
+    if wall_angle:
+        parts.append(wall_angle)
+    ending = str(item.get("session_ending") or "").strip()
+    if ending:
+        parts.append(f"Ended: {ending}")
+    cue = str(item.get("technique_cue") or "").strip()
+    if cue:
+        parts.append(f"Focus: {cue}")
+    dev = str(item.get("deviation_reason") or "").strip()
+    if dev:
+        parts.append(f"Changed: {dev}")
+    if not parts:
+        return raw
+    prefix = f"[{' · '.join(parts)}]"
+    return f"{prefix} {raw}" if raw else prefix
 
 
 def _iso_week_code(date_str: str) -> str:
@@ -60,8 +141,8 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
         wk_code = str(item.get("week_code") or _iso_week_code(sess_date)).lower()
 
         if entry_type == "finger":
-            notes = str(item.get("notes") or "").strip()
-            fs = item.get("feeling_strong")
+            notes = _format_structured_finger_notes(item)
+            fs = _opt_int(item.get("feeling_strong"))
             finger_rows.append(
                 {
                     "external_id": f"pwa-{entry_id}",
@@ -70,17 +151,17 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
                     "source": "iphone_pwa",
                     "protocol_type": str(item.get("protocol_type") or "pickup_block"),
                     "grip_type": str(item.get("grip_type") or "half crimp"),
-                    "edge_mm": float(item["edge_mm"]) if item.get("edge_mm") is not None else None,
-                    "sets": int(item["sets"]) if item.get("sets") is not None else None,
-                    "reps": int(item["reps"]) if item.get("reps") is not None else None,
-                    "weight_kg": float(item["weight_kg"]) if item.get("weight_kg") is not None else None,
-                    "hold_sec": float(item["hold_sec"]) if item.get("hold_sec") is not None else None,
-                    "rest_sec": int(item["rest_sec"]) if item.get("rest_sec") is not None else None,
-                    "rir_left": float(item["rir_left"]) if item.get("rir_left") is not None else None,
-                    "rir_right": float(item["rir_right"]) if item.get("rir_right") is not None else None,
-                    "feeling_strong": int(fs) if fs is not None else None,
+                    "edge_mm": _opt_float(item.get("edge_mm")),
+                    "sets": _opt_int(item.get("sets")),
+                    "reps": _opt_int(item.get("reps")),
+                    "weight_kg": _opt_float(item.get("weight_kg")),
+                    "hold_sec": _opt_float(item.get("hold_sec")),
+                    "rest_sec": _opt_int(item.get("rest_sec")),
+                    "rir_left": _opt_float(item.get("rir_left")),
+                    "rir_right": _opt_float(item.get("rir_right")),
+                    "feeling_strong": fs,
                     "sleep_ok": _parse_sleep_ok(item.get("sleep_ok")),
-                    "watch_sleep_score": float(item["watch_sleep_score"]) if item.get("watch_sleep_score") is not None else None,
+                    "watch_sleep_score": _opt_float(item.get("watch_sleep_score")),
                     "is_deload": 1 if item.get("is_deload") else 0,
                     "warmup_ok": 1 if item.get("warmup_ok", True) else 0,
                     "adherence_status": item.get("adherence_status") or None,
@@ -89,7 +170,6 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
                 }
             )
         elif entry_type == "climbing":
-            notes = str(item.get("notes") or "").strip()
             stype = str(item.get("session_type") or "Endurance")
             drill_id = item.get("drill_type")
             drill_meta = DRILL_BY_ID.get(str(drill_id)) if drill_id else None
@@ -99,7 +179,8 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
             if not category:
                 category = f"{stype} · {drill_label or 'Session'}" + (f" ({rope_mode})" if rope_mode else "")
 
-            fs = item.get("feeling_strong")
+            notes = _format_structured_climbing_notes(item, drill_label)
+            fs = _opt_int(item.get("feeling_strong"))
             climbing_rows.append(
                 {
                     "external_id": f"pwa-{entry_id}",
@@ -114,24 +195,22 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
                     "session_ending": item.get("session_ending") or None,
                     "category": category,
                     "location_style": str(item.get("location_style") or rope_mode or ""),
-                    "duration_min": float(item["duration_min"]) if item.get("duration_min") is not None else None,
-                    "rpe": float(item["rpe"]) if item.get("rpe") is not None else None,
-                    "peak_pump": float(item["peak_pump"]) if item.get("peak_pump") is not None else None,
-                    "feeling_strong": int(fs) if fs is not None else None,
+                    "duration_min": _opt_float(item.get("duration_min")),
+                    "rpe": _opt_float(item.get("rpe")),
+                    "peak_pump": _opt_float(item.get("peak_pump")),
+                    "feeling_strong": fs,
                     "sleep_ok": _parse_sleep_ok(item.get("sleep_ok")),
-                    "watch_sleep_score": float(item["watch_sleep_score"]) if item.get("watch_sleep_score") is not None else None,
+                    "watch_sleep_score": _opt_float(item.get("watch_sleep_score")),
                     "is_deload": 1 if item.get("is_deload") else 0,
                     "warmup_ok": 1 if item.get("warmup_ok", True) else 0,
                     "technique_cue": item.get("technique_cue") or None,
-                    "sets_count": int(item["sets_count"]) if item.get("sets_count") is not None else None,
-                    "rest_min": float(item["rest_min"]) if item.get("rest_min") is not None else None,
+                    "sets_count": _opt_int(item.get("sets_count")),
+                    "rest_min": _opt_float(item.get("rest_min")),
                     "adherence_status": item.get("adherence_status") or None,
                     "deviation_reason": item.get("deviation_reason") or None,
                     "primary_limiter": None,
-                    "arc_minutes": float(item["arc_minutes"]) if item.get("arc_minutes") is not None else None,
-                    "green_circuit_max_hold": (
-                        int(item["green_circuit_max_hold"]) if item.get("green_circuit_max_hold") is not None else None
-                    ),
+                    "arc_minutes": _opt_float(item.get("arc_minutes")),
+                    "green_circuit_max_hold": _opt_int(item.get("green_circuit_max_hold")),
                     "grades_summary": str(item.get("grades_summary") or ""),
                     "raw_notes": notes,
                 }
