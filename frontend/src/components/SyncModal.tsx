@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Copy, FolderSync, Loader2, NotebookPen, Upload, X, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
-import type { AppSettings } from '../types';
+import type { AppSettings, SyncStatus } from '../types';
 
 interface SyncModalProps {
   open: boolean;
@@ -9,8 +9,22 @@ interface SyncModalProps {
   onSynced: () => Promise<void>;
 }
 
+const SHORTCUT_TEMPLATE = JSON.stringify(
+  {
+    schema: 'climblog-health-v1',
+    date: 'YYYY-MM-DD',
+    sleep_hours: 7.5,
+    hrv_ms: 58,
+    rhr_bpm: 49,
+    body_mass_kg: 70.0,
+  },
+  null,
+  2
+);
+
 export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [icloudPath, setIcloudPath] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -19,11 +33,11 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
 
   useEffect(() => {
     if (!open) return;
-    api
-      .getSettings()
-      .then((s) => {
+    Promise.all([api.getSettings(), api.getSyncStatus()])
+      .then(([s, st]) => {
         setSettings(s);
-        setIcloudPath(s.icloud_inbox_dir || '');
+        setSyncStatus(st);
+        setIcloudPath(s.icloud_inbox_dir || st.icloud_inbox_dir || '');
       })
       .catch((e) => setErrorMsg(String(e)));
   }, [open]);
@@ -98,11 +112,20 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
       const hasEntries =
         Array.isArray(parsed) ||
         (parsed && (Array.isArray(parsed.entries) || parsed.type === 'finger' || parsed.type === 'climbing'));
-      if (!hasEntries) {
-        setErrorMsg('Clipboard JSON is missing workout entries.');
+      const hasHealth =
+        parsed &&
+        !Array.isArray(parsed) &&
+        (parsed.schema === 'climblog-health-v1' ||
+          'daily_health' in parsed ||
+          'days' in parsed ||
+          'data' in parsed ||
+          ('date' in parsed && ('sleep_total_min' in parsed || 'sleep_hours' in parsed || 'hrv_ms' in parsed)));
+      if (!hasEntries && !hasHealth) {
+        setErrorMsg('Clipboard JSON is missing workout entries or Apple Watch health data.');
         return;
       }
-      const fname = `gym-log-clipboard-${Date.now()}.json`;
+      const prefix = hasEntries ? 'gym-log-clipboard' : 'health-clipboard';
+      const fname = `${prefix}-${Date.now()}.json`;
       const file = new File([txt], fname, { type: 'application/json' });
       const res = await api.uploadFiles([file]);
       setStatusMsg(`Imported from clipboard (${res.uploaded.join(', ')})!`);
@@ -226,9 +249,20 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
             </div>
 
             <div>
-              <label className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                Optional iCloud Drive Folder (Auto-scanned on Sync)
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                  Shared iCloud Drive Folder (Auto-watched every {syncStatus?.auto_watch_interval_sec ?? 10}s)
+                </label>
+                {syncStatus?.icloud_active ? (
+                  <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    Active
+                  </span>
+                ) : (
+                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
+                    Not linked
+                  </span>
+                )}
+              </div>
               <div className="mt-1 flex gap-2">
                 <input
                   type="text"
@@ -245,6 +279,29 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
                   Save
                 </button>
               </div>
+              {syncStatus?.last_ingested_at ? (
+                <div className="mt-1.5 text-[11px] text-slate-400">
+                  Last auto-sync: <span className="font-mono text-slate-300">{syncStatus.last_ingested_at}</span>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="border-t border-slate-800 pt-2.5 text-[11px] text-slate-300 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-sky-300">Apple Watch → iOS Morning Shortcut JSON</span>
+                <button
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(SHORTCUT_TEMPLATE);
+                    setStatusMsg('Copied Apple Watch Shortcut JSON template to clipboard.');
+                  }}
+                  className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-cyan-300 hover:bg-slate-700"
+                >
+                  Copy Template
+                </button>
+              </div>
+              <p className="text-slate-400">
+                Save <code>health-YYYY-MM-DD.json</code> into <code>iCloud Drive/training_tracker/inbox</code> from iOS Shortcuts or Health Auto Export to sync Watch Sleep, HRV & RHR automatically to Mac, and sync <code>iphone-sync-bundle.json</code> back to your phone.
+              </p>
             </div>
           </div>
 

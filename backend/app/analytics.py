@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from datetime import date, datetime
@@ -305,11 +306,28 @@ def _build_sleep_score_lookup(conn: sqlite3.Connection) -> dict[str, dict[str, A
     }
 
 
+def _attach_parsed_sets(sessions: list[dict[str, Any]]) -> None:
+    """Attach decoded set_logs array from sets_json on climbing session dicts."""
+    for s in sessions:
+        raw_sets = s.get("sets_json")
+        if isinstance(raw_sets, str) and raw_sets.strip():
+            try:
+                parsed = json.loads(raw_sets)
+                s["set_logs"] = parsed if isinstance(parsed, list) else []
+            except json.JSONDecodeError:
+                s["set_logs"] = []
+        elif isinstance(raw_sets, list):
+            s["set_logs"] = raw_sets
+        else:
+            s["set_logs"] = []
+
+
 def compute_climbing_with_watch(conn: sqlite3.Connection) -> dict[str, Any]:
     sessions = [
         dict(r)
         for r in conn.execute("SELECT * FROM climbing_sessions ORDER BY date ASC, external_id ASC").fetchall()
     ]
+    _attach_parsed_sets(sessions)
     workouts = [
         dict(r)
         for r in conn.execute("SELECT * FROM watch_workouts ORDER BY start_time ASC").fetchall()
@@ -383,6 +401,7 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
         dict(r)
         for r in conn.execute("SELECT * FROM climbing_sessions ORDER BY date ASC").fetchall()
     ]
+    _attach_parsed_sets(actual_climb)
     actual_finger = enrich_finger_sessions(conn)
     revisions = [
         dict(r)
@@ -530,6 +549,8 @@ def compute_weekly_summary_and_plan(conn: sqlite3.Connection) -> dict[str, Any]:
                         "sleep_ok": c.get("sleep_ok"),
                         "watch_sleep_score": c.get("watch_sleep_score"),
                         "arc_minutes": c["arc_minutes"],
+                        "grades_summary": c.get("grades_summary"),
+                        "set_logs": c.get("set_logs", []),
                         "raw_notes": c["raw_notes"],
                     }
                     for c in b["climbing_sessions"]

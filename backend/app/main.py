@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
+import logging
 import shutil
 import uuid
 from contextlib import asynccontextmanager
@@ -42,8 +46,10 @@ from app.db import (
     init_db,
     set_setting,
     upsert_climbing_sessions,
+    upsert_daily_health,
     upsert_finger_sessions,
     upsert_program_weeks,
+    upsert_watch_workouts,
     utc_now_iso,
 )
 from app.knowledge_base import (
@@ -52,18 +58,47 @@ from app.knowledge_base import (
     TECHNIQUE_MENTAL_CUES,
     TRAINING_PRINCIPLES,
 )
+from app.parsers.apple_health import parse_incremental_health_payload
 from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
-from app.sync_service import sync_all_sources, sync_from_macos_notes
+from app.sync_service import (
+    DEFAULT_ICLOUD_BUNDLE_DISPLAY,
+    ensure_shared_icloud_inbox,
+    sanitize_display_path,
+    sync_all_sources,
+    sync_from_macos_notes,
+    write_shared_iphone_bundle,
+)
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+AUTO_WATCH_INTERVAL_SEC = 10
+logger = logging.getLogger(__name__)
+
+
+async def _auto_sync_loop() -> None:
+    """Poll shared local & iCloud Drive inbox folders for new iPhone logs or Watch health drops."""
+    while True:
+        await asyncio.sleep(AUTO_WATCH_INTERVAL_SEC)
+        try:
+            with db_session(DEFAULT_DB_PATH) as conn:
+                sync_all_sources(conn, force=False)
+        except Exception as exc:
+            logger.debug("Auto-sync loop skipped iteration: %s", exc)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db(DEFAULT_DB_PATH)
     with db_session(DEFAULT_DB_PATH) as conn:
+        ensure_shared_icloud_inbox(conn)
         sync_all_sources(conn)
-    yield
+        write_shared_iphone_bundle(conn)
+    watch_task = asyncio.create_task(_auto_sync_loop())
+    try:
+        yield
+    finally:
+        watch_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watch_task
 
 
 app = FastAPI(title="Climbing & Finger AI Coach", version="3.0.0", lifespan=lifespan)
@@ -151,6 +186,7 @@ class ClimbingSessionCreate(BaseModel):
     arc_minutes: float | None = None
     green_circuit_max_hold: int | None = None
     grades_summary: str = ""
+    set_logs: list[dict[str, Any]] | None = None
     notes: str = ""
 
 
@@ -294,6 +330,7 @@ def api_update_program_session(session_id: str, req: ProgramSessionUpdateRequest
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="Program session not found.")
         row = conn.execute("SELECT * FROM program_sessions WHERE id = ?", (session_id,)).fetchone()
+        write_shared_iphone_bundle(conn)
         return dict(row)
 
 
@@ -313,6 +350,7 @@ def api_upsert_program_week(req: ProgramWeekUpdateRequest) -> dict[str, Any]:
         }
         upsert_program_weeks(conn, [row])
         conn.execute("UPDATE program_sessions SET is_deload = ? WHERE week_code = ?", (req.is_deload, req.week_code))
+        write_shared_iphone_bundle(conn)
         return row
 
 
@@ -347,13 +385,17 @@ async def api_adapt_program_stream(req: ProgramAdaptRequest) -> StreamingRespons
 @app.post("/api/program/apply")
 def api_apply_program(req: ProgramApplyRequest) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
-        return apply_program_adaptation(conn, req.proposed_weeks, req.summary, req.model_used)
+        res = apply_program_adaptation(conn, req.proposed_weeks, req.summary, req.model_used)
+        write_shared_iphone_bundle(conn)
+        return res
 
 
 @app.post("/api/program/undo")
 def api_undo_program() -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
-        return undo_last_program_revision(conn)
+        res = undo_last_program_revision(conn)
+        write_shared_iphone_bundle(conn)
+        return res
 
 
 @app.post("/api/sync")
@@ -467,12 +509,46 @@ def api_delete_memory(memory_id: int) -> dict[str, bool]:
         return {"deleted": True}
 
 
+@app.post("/api/health/ingest")
+def api_health_ingest(payload: dict[str, Any]) -> dict[str, Any]:
+    d_rows, w_rows = parse_incremental_health_payload(payload)
+    if not d_rows and not w_rows:
+        raise HTTPException(status_code=400, detail="Unrecognized health JSON payload.")
+    with db_session(DEFAULT_DB_PATH) as conn:
+        dc = upsert_daily_health(conn, d_rows)
+        wc = upsert_watch_workouts(conn, w_rows)
+        set_setting(conn, "last_ingested_at", utc_now_iso())
+        write_shared_iphone_bundle(conn)
+    return {"health_days_upserted": dc, "workouts_upserted": wc}
+
+
+@app.get("/api/sync/status")
+def api_sync_status() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        _, display_icloud, icloud_active = ensure_shared_icloud_inbox(conn)
+        raw_summary = get_setting(conn, "last_ingested_summary", "[]")
+        try:
+            parsed_summary = json.loads(raw_summary)
+        except json.JSONDecodeError:
+            parsed_summary = []
+        return {
+            "inbox_dir": "data/inbox",
+            "icloud_inbox_dir": display_icloud,
+            "icloud_active": icloud_active,
+            "shared_bundle_path": DEFAULT_ICLOUD_BUNDLE_DISPLAY if icloud_active else "",
+            "auto_watch_interval_sec": AUTO_WATCH_INTERVAL_SEC,
+            "last_ingested_at": get_setting(conn, "last_ingested_at", ""),
+            "last_ingested_summary": parsed_summary,
+        }
+
+
 @app.get("/api/settings")
 def api_get_settings() -> dict[str, str]:
     with db_session(DEFAULT_DB_PATH) as conn:
+        _, display_icloud, _ = ensure_shared_icloud_inbox(conn)
         return {
             "inbox_dir": "data/inbox",
-            "icloud_inbox_dir": get_setting(conn, "icloud_inbox_dir", ""),
+            "icloud_inbox_dir": display_icloud,
             "model_slug_carbon_high": get_setting(conn, "model_slug_carbon_high", ""),
             "model_slug_neon": get_setting(conn, "model_slug_neon", ""),
             "model_slug_opus": get_setting(conn, "model_slug_opus", ""),
@@ -485,7 +561,8 @@ def api_update_settings(req: SettingsUpdateRequest) -> dict[str, str]:
         for field in ("icloud_inbox_dir", "model_slug_carbon_high", "model_slug_neon", "model_slug_opus"):
             val = getattr(req, field)
             if val is not None:
-                set_setting(conn, field, val.strip())
+                clean = sanitize_display_path(val) if field == "icloud_inbox_dir" else val.strip()
+                set_setting(conn, field, clean)
     return api_get_settings()
 
 

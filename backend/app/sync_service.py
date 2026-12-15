@@ -25,6 +25,7 @@ from app.db import (
     upsert_program_weeks,
     upsert_pump_scale,
     upsert_watch_workouts,
+    utc_now_iso,
 )
 from app.knowledge_base import TRAINING_PRINCIPLES
 from app.parsers.apple_health import (
@@ -38,6 +39,126 @@ from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_paylo
 from app.parsers.textclipping import extract_text_from_file, pull_apple_note_macos
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ICLOUD_ROOT_REL = Path("Library/Mobile Documents/com~apple~CloudDocs")
+DEFAULT_ICLOUD_TRACKER_REL = DEFAULT_ICLOUD_ROOT_REL / "training_tracker"
+DEFAULT_ICLOUD_INBOX_DISPLAY = "~/Library/Mobile Documents/com~apple~CloudDocs/training_tracker/inbox"
+DEFAULT_ICLOUD_BUNDLE_DISPLAY = "~/Library/Mobile Documents/com~apple~CloudDocs/training_tracker/iphone-sync-bundle.json"
+
+
+def sanitize_display_path(raw_path: str) -> str:
+    """Replace user home directory prefix with '~' so local usernames are never exposed."""
+    s = (raw_path or "").strip()
+    if not s:
+        return ""
+    home_str = str(Path.home())
+    if s.startswith(home_str):
+        return "~" + s[len(home_str) :]
+    return s
+
+
+def ensure_shared_icloud_inbox(conn: sqlite3.Connection) -> tuple[Path | None, str, bool]:
+    """Ensure the shared iCloud Drive inbox folder is configured and exists when iCloud Drive is available."""
+    configured = sanitize_display_path(get_setting(conn, "icloud_inbox_dir", ""))
+    if configured:
+        resolved = Path(configured).expanduser()
+        try:
+            is_dir = resolved.is_dir()
+            if not is_dir and resolved.parent.parent.is_dir():
+                resolved.mkdir(parents=True, exist_ok=True)
+                is_dir = resolved.is_dir()
+            return (resolved if is_dir else None), configured, is_dir
+        except OSError:
+            return None, configured, False
+
+    try:
+        icloud_root = Path.home() / DEFAULT_ICLOUD_ROOT_REL
+        if icloud_root.is_dir():
+            default_inbox = Path.home() / DEFAULT_ICLOUD_TRACKER_REL / "inbox"
+            default_inbox.mkdir(parents=True, exist_ok=True)
+            set_setting(conn, "icloud_inbox_dir", DEFAULT_ICLOUD_INBOX_DISPLAY)
+            return default_inbox, DEFAULT_ICLOUD_INBOX_DISPLAY, True
+    except OSError:
+        pass
+    return None, "", False
+
+
+def write_shared_iphone_bundle(conn: sqlite3.Connection) -> bool:
+    """Write combined program + recent Apple Watch health bundle to shared iCloud Drive root."""
+    from app.analytics import compute_health_readiness_series, get_program_payload
+
+    try:
+        resolved_inbox, _, is_active = ensure_shared_icloud_inbox(conn)
+        if not is_active or not resolved_inbox:
+            return False
+        shared_dir = resolved_inbox.parent if resolved_inbox.name == "inbox" else resolved_inbox
+        bundle_path = shared_dir / "iphone-sync-bundle.json"
+        prog = get_program_payload(conn)
+        health = compute_health_readiness_series(conn, limit=45)
+        compact_days = [
+            {
+                "date": r["date"],
+                "sleep_total_min": r.get("sleep_total_min"),
+                "sleep_deep_min": r.get("sleep_deep_min"),
+                "sleep_rem_min": r.get("sleep_rem_min"),
+                "sleep_core_min": r.get("sleep_core_min"),
+                "sleep_awake_min": r.get("sleep_awake_min"),
+                "sleep_score": r.get("sleep_score"),
+                "sleep_source": r.get("sleep_source"),
+                "hrv_ms": r.get("hrv_ms"),
+                "hrv_overnight_ms": r.get("hrv_overnight_ms"),
+                "hrv_effective_ms": r.get("hrv_effective_ms"),
+                "rhr_bpm": r.get("rhr_bpm"),
+                "resp_rate": r.get("resp_rate"),
+                "body_mass_kg": r.get("body_mass_kg"),
+            }
+            for r in health.get("series", [])
+        ]
+        payload = {
+            "schema": "climblog-bundle-v1",
+            "exported_at": utc_now_iso(),
+            "weeks": prog.get("weeks", []),
+            "daily_health": compact_days,
+        }
+        bundle_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def _is_workout_pwa_json(parsed_json: Any) -> bool:
+    if isinstance(parsed_json, dict):
+        if "entries" in parsed_json:
+            return True
+        if parsed_json.get("type") in ("finger", "climbing"):
+            return True
+    elif isinstance(parsed_json, list):
+        return any(isinstance(x, dict) and x.get("type") in ("finger", "climbing") for x in parsed_json)
+    return False
+
+
+def _is_program_bundle_only(parsed_json: Any) -> bool:
+    if not isinstance(parsed_json, dict):
+        return False
+    if parsed_json.get("schema") in ("climblog-bundle-v1", "climblog-plan-v1"):
+        return True
+    if "weeks" in parsed_json and "entries" not in parsed_json and "daily_health" not in parsed_json and "days" not in parsed_json:
+        return True
+    return False
+
+
+def _is_health_json(parsed_json: Any) -> bool:
+    if not isinstance(parsed_json, dict):
+        return False
+    if parsed_json.get("schema") == "climblog-health-v1":
+        return True
+    if any(k in parsed_json for k in ("daily_health", "days", "data")):
+        return True
+    if parsed_json.get("date") and any(
+        k in parsed_json for k in ("sleep_total_min", "sleep_hours", "sleep_score", "hrv_ms", "hrv_overnight_ms", "rhr_bpm", "body_mass_kg")
+    ):
+        return True
+    return False
 
 
 def _backfill_program_finger_weights(conn: sqlite3.Connection) -> None:
@@ -114,11 +235,19 @@ def sync_all_sources(
     refresh_notes, refresh_health_zip = _ensure_v3_migration(conn)
 
     candidate_dirs = [inbox_dir]
-    extra_dir_str = get_setting(conn, "icloud_inbox_dir", "").strip()
-    if extra_dir_str:
-        extra_path = Path(extra_dir_str).expanduser()
-        if extra_path.is_dir():
-            candidate_dirs.append(extra_path)
+    if inbox_dir == INBOX_DIR:
+        resolved_icloud, _, icloud_ok = ensure_shared_icloud_inbox(conn)
+        if icloud_ok and resolved_icloud:
+            candidate_dirs.append(resolved_icloud)
+    else:
+        extra_dir_str = get_setting(conn, "icloud_inbox_dir", "").strip()
+        if extra_dir_str:
+            extra_path = Path(extra_dir_str).expanduser()
+            try:
+                if extra_path.is_dir():
+                    candidate_dirs.append(extra_path)
+            except OSError:
+                pass
 
     files_to_check: list[Path] = []
     for root_file in [
@@ -185,7 +314,9 @@ def sync_all_sources(
             elif suffix == ".json":
                 raw_txt = p.read_text(encoding="utf-8")
                 parsed_json = json.loads(raw_txt)
-                if '"entries"' in raw_txt or '"type": "finger"' in raw_txt or '"type": "climbing"' in raw_txt:
+                if _is_program_bundle_only(parsed_json):
+                    summary = "skipped shared phone bundle"
+                elif _is_workout_pwa_json(parsed_json):
                     f_rows, c_rows = parse_pwa_payload(parsed_json)
                     fc = upsert_finger_sessions(conn, f_rows)
                     cc = upsert_climbing_sessions(conn, c_rows)
@@ -196,13 +327,15 @@ def sync_all_sources(
                     totals["finger_upserted"] += fc
                     totals["climbing_upserted"] += cc
                     summary = f"pwa_finger={fc}, pwa_climbing={cc}"
-                else:
+                elif _is_health_json(parsed_json):
                     d_rows, w_rows = parse_incremental_health_json(p)
                     dc = upsert_daily_health(conn, d_rows)
                     wc = upsert_watch_workouts(conn, w_rows)
                     totals["health_days_upserted"] += dc
                     totals["workouts_upserted"] += wc
                     summary = f"health_days={dc}, workouts={wc}"
+                else:
+                    summary = "ignored unrecognized json"
 
             elif suffix == ".zip":
                 d_rows, w_rows = ingest_health_zip(p)
@@ -232,6 +365,11 @@ def sync_all_sources(
             totals["errors"].append(f"{p.name}: {exc}")
 
     _backfill_program_finger_weights(conn)
+    if totals["files_processed"] > 0:
+        set_setting(conn, "last_ingested_at", utc_now_iso())
+        set_setting(conn, "last_ingested_summary", json.dumps(totals["details"][-5:]))
+        if inbox_dir == INBOX_DIR:
+            write_shared_iphone_bundle(conn)
     return totals
 
 

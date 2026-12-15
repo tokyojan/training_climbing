@@ -189,30 +189,65 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
     await loadProgram();
   };
 
-  const handleExportProgramToPhone = () => {
-    if (!program) return;
-    const blob = new Blob(
-      [JSON.stringify({ exported_at: new Date().toISOString(), weeks: program.weeks }, null, 2)],
-      { type: 'application/json' }
-    );
+  const buildIphoneSyncBundle = async () => {
+    if (!program) return null;
+    let dailyHealth: Array<Record<string, unknown>> = [];
+    try {
+      const h = await api.getHealthTrends();
+      dailyHealth = h.series.slice(-45).map((r) => ({
+        date: r.date,
+        sleep_total_min: r.sleep_total_min,
+        sleep_deep_min: r.sleep_deep_min,
+        sleep_rem_min: r.sleep_rem_min,
+        sleep_core_min: r.sleep_core_min,
+        sleep_awake_min: r.sleep_awake_min,
+        sleep_score: r.sleep_score,
+        sleep_source: r.sleep_source,
+        hrv_ms: r.hrv_ms,
+        hrv_overnight_ms: r.hrv_overnight_ms,
+        hrv_effective_ms: r.hrv_effective_ms,
+        rhr_bpm: r.rhr_bpm,
+        resp_rate: r.resp_rate,
+        body_mass_kg: r.body_mass_kg,
+      }));
+    } catch {
+      // fall back to program-only export if health fetch fails
+    }
+    return {
+      schema: 'climblog-bundle-v1',
+      exported_at: new Date().toISOString(),
+      weeks: program.weeks,
+      daily_health: dailyHealth,
+    };
+  };
+
+  const handleExportProgramToPhone = async () => {
+    const bundle = await buildIphoneSyncBundle();
+    if (!bundle) return;
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'program-plan.json';
+    a.download = 'iphone-sync-bundle.json';
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    setMessage('Exported program-plan.json — open in iPhone ClimbLog → "Plan" button to update offline phone schedule.');
+    setMessage(
+      `Exported iphone-sync-bundle.json (${bundle.weeks.length} weeks + ${bundle.daily_health.length} Watch days) — open in iPhone ClimbLog → "File" button.`
+    );
   };
 
   const handleCopyPlanForPhone = async () => {
-    if (!program) return;
+    const bundle = await buildIphoneSyncBundle();
+    if (!bundle) return;
     try {
-      await navigator.clipboard.writeText(JSON.stringify({ weeks: program.weeks }, null, 2));
-      setMessage('Copied plan JSON to Clipboard! On your iPhone (Universal Clipboard), open ClimbLog → Paste Plan.');
+      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+      setMessage(
+        `Copied plan + ${bundle.daily_health.length} Watch health days to Clipboard! On your iPhone, open ClimbLog → Paste.`
+      );
     } catch {
-      setError('Could not copy to clipboard — use Export Plan to iPhone instead.');
+      setError('Could not copy to clipboard — use Export Plan File instead.');
     }
   };
 

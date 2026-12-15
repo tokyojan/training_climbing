@@ -1,4 +1,4 @@
-import type { SessionPillar } from '../types';
+import type { ClimbingSetLog, DailyHealthRow, SessionPillar } from '../types';
 
 export interface OfflineFingerEntry {
   id: string;
@@ -38,6 +38,8 @@ export interface OfflineClimbingEntry {
   wall_angle: string;
   session_ending: string;
   location_style: string;
+  venue_name?: string;
+  indoor?: boolean;
   duration_min: number;
   sets_count: number | null;
   rest_min: number | null;
@@ -54,6 +56,7 @@ export interface OfflineClimbingEntry {
   arc_minutes: number | null;
   green_circuit_max_hold: number | null;
   grades_summary: string;
+  set_logs?: ClimbingSetLog[];
   notes: string;
   synced?: boolean;
   created_at: string;
@@ -62,6 +65,8 @@ export interface OfflineClimbingEntry {
 export type OfflineEntry = OfflineFingerEntry | OfflineClimbingEntry;
 
 const STORAGE_KEY = 'climblog_offline_entries_v3';
+const OFFLINE_HEALTH_KEY = 'climblog_offline_health_v1';
+const LAST_VENUE_KEY = 'climblog_last_venues_v1';
 const IDB_NAME = 'climblog_idb_v1';
 const IDB_STORE = 'kv';
 
@@ -244,6 +249,275 @@ export async function exportAndShareEntries(
   a.remove();
   URL.revokeObjectURL(url);
   return 'downloaded';
+}
+
+function flexFloat(val: unknown): number | null {
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  const s = String(val).trim();
+  if (!s) return null;
+  const hm = s.match(/^\s*(\d+)\s*h(?:ours?|rs?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?\s*$/i);
+  if (hm) {
+    return Math.round((Number(hm[1]) * 60 + Number(hm[2] || 0)) * 10) / 10;
+  }
+  const normalized = s.replace(',', '.');
+  const m = normalized.match(/[-+]?\d+(?:\.\d+)?/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function computeClientSleepScore(row: Partial<DailyHealthRow>): number | null {
+  if (row.sleep_score !== null && row.sleep_score !== undefined) {
+    return Math.round(Math.max(10, Math.min(100, row.sleep_score)));
+  }
+  const total = row.sleep_total_min;
+  if (!total || total <= 0) return null;
+  const durScore = Math.min(100, (total / 465) * 100);
+  const deep = row.sleep_deep_min;
+  const rem = row.sleep_rem_min;
+  const stageScore =
+    deep !== null && deep !== undefined && rem !== null && rem !== undefined
+      ? Math.min(100, ((deep + rem) / total / 0.42) * 100)
+      : durScore * 0.9;
+  const awake = row.sleep_awake_min;
+  const contScore =
+    awake !== null && awake !== undefined && total + awake > 0
+      ? Math.max(0, Math.min(100, ((total / (total + awake) - 0.75) / 0.22) * 100))
+      : 88;
+  const consScore = 85;
+  const score = 0.5 * durScore + 0.25 * stageScore + 0.15 * contScore + 0.1 * consScore;
+  return Math.round(Math.max(10, Math.min(100, score)));
+}
+
+function normalizeHealthRow(raw: Record<string, unknown>): DailyHealthRow | null {
+  const dateStr = String(raw.date || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  let sleepTotal = flexFloat(raw.sleep_total_min);
+  if (sleepTotal === null) {
+    const hrs = flexFloat(raw.sleep_hours);
+    if (hrs !== null) sleepTotal = Math.round(hrs * 60 * 10) / 10;
+  }
+  const minsOrHrs = (mk: string, hk: string) => {
+    const m = flexFloat(raw[mk]);
+    if (m !== null) return m;
+    const h = flexFloat(raw[hk]);
+    return h !== null ? Math.round(h * 60 * 10) / 10 : null;
+  };
+  const hrvMs = flexFloat(raw.hrv_ms);
+  const hrvOvernight = flexFloat(raw.hrv_overnight_ms);
+  const hrvEffective = flexFloat(raw.hrv_effective_ms) ?? hrvOvernight ?? hrvMs;
+  const partial: DailyHealthRow = {
+    date: dateStr,
+    sleep_total_min: sleepTotal,
+    sleep_deep_min: minsOrHrs('sleep_deep_min', 'sleep_deep_hours'),
+    sleep_rem_min: minsOrHrs('sleep_rem_min', 'sleep_rem_hours'),
+    sleep_core_min: minsOrHrs('sleep_core_min', 'sleep_core_hours'),
+    sleep_awake_min: minsOrHrs('sleep_awake_min', 'sleep_awake_hours'),
+    sleep_score: flexFloat(raw.sleep_score),
+    sleep_source: String(raw.sleep_source || 'Apple Watch Shortcut'),
+    bedtime_local: typeof raw.bedtime_local === 'string' ? raw.bedtime_local : null,
+    wake_local: typeof raw.wake_local === 'string' ? raw.wake_local : null,
+    hrv_ms: hrvMs,
+    hrv_overnight_ms: hrvOvernight,
+    hrv_effective_ms: hrvEffective,
+    hrv_60d_avg: null,
+    hrv_60d_low: null,
+    hrv_60d_high: null,
+    rhr_bpm: flexFloat(raw.rhr_bpm),
+    rhr_60d_avg: null,
+    rhr_60d_low: null,
+    rhr_60d_high: null,
+    resp_rate: flexFloat(raw.resp_rate),
+    body_mass_kg: flexFloat(raw.body_mass_kg),
+    body_fat_pct: flexFloat(raw.body_fat_pct),
+    lean_mass_kg: flexFloat(raw.lean_mass_kg),
+    readiness_score: flexFloat(raw.readiness_score),
+  };
+  partial.sleep_score = computeClientSleepScore(partial);
+  return partial;
+}
+
+export function parseIncomingHealthPayload(parsed: unknown): DailyHealthRow[] {
+  if (!parsed) return [];
+  const out: DailyHealthRow[] = [];
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) {
+      if (item && typeof item === 'object') {
+        const n = normalizeHealthRow(item as Record<string, unknown>);
+        if (n) out.push(n);
+      }
+    }
+    return out;
+  }
+  if (typeof parsed !== 'object') return [];
+  const obj = parsed as Record<string, unknown>;
+  const list = Array.isArray(obj.daily_health)
+    ? obj.daily_health
+    : Array.isArray(obj.days)
+    ? obj.days
+    : null;
+  if (list) {
+    for (const item of list) {
+      if (item && typeof item === 'object') {
+        const n = normalizeHealthRow(item as Record<string, unknown>);
+        if (n) out.push(n);
+      }
+    }
+    return out;
+  }
+  if (
+    typeof obj.date === 'string' &&
+    ('sleep_total_min' in obj ||
+      'sleep_hours' in obj ||
+      'sleep_score' in obj ||
+      'hrv_ms' in obj ||
+      'hrv_overnight_ms' in obj ||
+      'rhr_bpm' in obj ||
+      'body_mass_kg' in obj ||
+      obj.schema === 'climblog-health-v1')
+  ) {
+    const n = normalizeHealthRow(obj);
+    if (n) out.push(n);
+    return out;
+  }
+  if (obj.data && typeof obj.data === 'object') {
+    const metrics = (obj.data as { metrics?: Array<{ name?: string; data?: Array<Record<string, unknown>> }> }).metrics;
+    if (Array.isArray(metrics)) {
+      const byDay: Record<string, Record<string, unknown>> = {};
+      for (const m of metrics) {
+        const nm = String(m.name || '').toLowerCase();
+        for (const pt of m.data || []) {
+          const day = String(pt.date || '').slice(0, 10);
+          if (!day) continue;
+          const rec = byDay[day] || (byDay[day] = { date: day, sleep_source: 'Health Auto Export' });
+          if (nm.includes('sleep')) {
+            const deep = flexFloat(pt.deep);
+            const rem = flexFloat(pt.rem);
+            const core = flexFloat(pt.core);
+            const asleep = flexFloat(pt.asleep);
+            if (deep !== null) rec.sleep_deep_min = Math.round(deep * 60 * 10) / 10;
+            if (rem !== null) rec.sleep_rem_min = Math.round(rem * 60 * 10) / 10;
+            if (core !== null) rec.sleep_core_min = Math.round(core * 60 * 10) / 10;
+            if (asleep !== null) rec.sleep_total_min = Math.round(asleep * 60 * 10) / 10;
+          } else if (nm.includes('heart_rate_variability')) {
+            rec.hrv_ms = flexFloat(pt.qty);
+          } else if (nm.includes('resting_heart_rate')) {
+            rec.rhr_bpm = flexFloat(pt.qty);
+          } else if (nm.includes('respiratory_rate')) {
+            rec.resp_rate = flexFloat(pt.qty);
+          } else if (nm.includes('weight') || nm.includes('body_mass')) {
+            rec.body_mass_kg = flexFloat(pt.qty);
+          }
+        }
+      }
+      for (const rec of Object.values(byDay)) {
+        const n = normalizeHealthRow(rec);
+        if (n) out.push(n);
+      }
+    }
+  }
+  return out;
+}
+
+export function loadOfflineHealth(): Record<string, DailyHealthRow> {
+  try {
+    const raw = localStorage.getItem(OFFLINE_HEALTH_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, DailyHealthRow>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveOfflineHealthDays(days: DailyHealthRow[]): Record<string, DailyHealthRow> {
+  const map = { ...loadOfflineHealth() };
+  for (const d of days) {
+    if (!d.date) continue;
+    const prev = map[d.date];
+    const merged: DailyHealthRow = {
+      ...prev,
+      ...Object.fromEntries(Object.entries(d).filter(([, v]) => v !== null && v !== undefined)),
+    } as DailyHealthRow;
+    if (merged.sleep_score === null || merged.sleep_score === undefined) {
+      merged.sleep_score = computeClientSleepScore(merged);
+    }
+    map[d.date] = merged;
+  }
+  const sortedKeys = Object.keys(map).sort().slice(-120);
+  const trimmed: Record<string, DailyHealthRow> = {};
+  for (const k of sortedKeys) trimmed[k] = map[k];
+  localStorage.setItem(OFFLINE_HEALTH_KEY, JSON.stringify(trimmed));
+  void idbSet(OFFLINE_HEALTH_KEY, trimmed);
+  return trimmed;
+}
+
+export async function initPersistentHealth(): Promise<Record<string, DailyHealthRow> | null> {
+  const current = loadOfflineHealth();
+  if (Object.keys(current).length === 0) {
+    const backedUp = await idbGet<Record<string, DailyHealthRow>>(OFFLINE_HEALTH_KEY);
+    if (backedUp && typeof backedUp === 'object' && Object.keys(backedUp).length > 0) {
+      localStorage.setItem(OFFLINE_HEALTH_KEY, JSON.stringify(backedUp));
+      return backedUp;
+    }
+  } else {
+    void idbSet(OFFLINE_HEALTH_KEY, current);
+  }
+  return null;
+}
+
+export function consumeUrlHealthHash(): DailyHealthRow[] {
+  if (typeof window === 'undefined') return [];
+  const h = window.location.hash || '';
+  if (!h.startsWith('#health=')) return [];
+  try {
+    const rawParam = h.slice(8);
+    let jsonStr = '';
+    if (rawParam.startsWith('%7B') || rawParam.startsWith('{') || rawParam.startsWith('[')) {
+      jsonStr = decodeURIComponent(rawParam);
+    } else {
+      const b64 = rawParam.replace(/-/g, '+').replace(/_/g, '/');
+      const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
+      const bin = atob(b64 + pad);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      jsonStr = new TextDecoder().decode(bytes);
+    }
+    const parsed = JSON.parse(jsonStr);
+    const days = parseIncomingHealthPayload(parsed);
+    if (days.length > 0) {
+      saveOfflineHealthDays(days);
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    return days;
+  } catch {
+    return [];
+  }
+}
+
+export function loadLastVenues(): { indoor: string; outdoor: string } {
+  try {
+    const raw = localStorage.getItem(LAST_VENUE_KEY);
+    if (!raw) return { indoor: '', outdoor: '' };
+    const parsed = JSON.parse(raw);
+    return {
+      indoor: typeof parsed?.indoor === 'string' ? parsed.indoor : '',
+      outdoor: typeof parsed?.outdoor === 'string' ? parsed.outdoor : '',
+    };
+  } catch {
+    return { indoor: '', outdoor: '' };
+  }
+}
+
+export function saveLastVenue(indoor: boolean, name: string): void {
+  const trimmed = name.trim();
+  if (!trimmed) return;
+  const cur = loadLastVenues();
+  const next = indoor ? { ...cur, indoor: trimmed } : { ...cur, outdoor: trimmed };
+  localStorage.setItem(LAST_VENUE_KEY, JSON.stringify(next));
 }
 
 export const PUMP_SCALE_REF = [

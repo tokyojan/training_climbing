@@ -13,6 +13,7 @@ import type {
   ProgramSession,
   ProgramWeek,
   PumpScaleRow,
+  SyncStatus,
   WatchWorkout,
 } from '../types';
 
@@ -274,4 +275,6 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  getSyncStatus: () => requestJson<SyncStatus>('/api/sync/status'),
 };

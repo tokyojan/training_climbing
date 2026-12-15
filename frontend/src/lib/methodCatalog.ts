@@ -805,6 +805,138 @@ export const WHITE_PAPER_PRINCIPLES = [
   'Peaking & Taper (R25): Keep finger force and crisp moves while cutting total duration 40–60% in the final 1–2 weeks before your target goal trip.',
 ];
 
+export interface MethodSetConfig {
+  itemLabel: string;
+  defaultCount: number;
+  outcomes: string[];
+  gradeLabel: string;
+  gradePlaceholder: string;
+  secondaryGradeLabel?: string;
+  secondaryGradePlaceholder?: string;
+  hasDurationMin?: boolean;
+  defaultDurationMin?: number;
+  hasMaxHold?: boolean;
+  hasMoves?: boolean;
+  defaultMoves?: number;
+  hasTries?: boolean;
+  commentPlaceholder: string;
+}
+
+export function getMethodSetConfig(drillId: string): MethodSetConfig {
+  switch (drillId) {
+    case 'double_laps':
+      return {
+        itemLabel: 'Set',
+        defaultCount: 3,
+        outcomes: ['2/2 Clean', 'Fell Lap 2', 'Hung / Took'],
+        gradeLabel: 'Route Grade',
+        gradePlaceholder: 'e.g. 6b+',
+        commentPlaceholder: 'How both laps felt (e.g. good mid-wall shake, pumped near top)',
+      };
+    case 'routes_2x4':
+      return {
+        itemLabel: 'Set',
+        defaultCount: 3,
+        outcomes: ['2/2 Clean', 'Hung Lap 1', 'Fell Lap 2'],
+        gradeLabel: 'Hard Grade',
+        gradePlaceholder: 'e.g. 6c',
+        secondaryGradeLabel: 'Easy Lap Grade',
+        secondaryGradePlaceholder: 'e.g. 6a+',
+        commentPlaceholder: 'Recovery on easy lap or where forearm pump peaked',
+      };
+    case 'spray_circuit':
+    case 'circuit_15_20':
+      return {
+        itemLabel: 'Set',
+        defaultCount: 4,
+        outcomes: ['Finished', 'Highpoint', 'Fell Early'],
+        gradeLabel: 'Circuit / Difficulty',
+        gradePlaceholder: 'e.g. Benchmark Circuit',
+        hasMaxHold: true,
+        commentPlaceholder: 'Where pump built up, rest hold quality, or feet notes',
+      };
+    case 'arc':
+    case 'endurance_circles':
+    case 'continuous_endurance':
+      return {
+        itemLabel: 'Set',
+        defaultCount: drillId === 'continuous_endurance' ? 1 : drillId === 'endurance_circles' ? 3 : 2,
+        outcomes: ['Pump ≤ 3', 'Pump 4+'],
+        gradeLabel: 'Grade / Terrain',
+        gradePlaceholder: 'e.g. 5.9–5.10a',
+        hasDurationMin: true,
+        defaultDurationMin: drillId === 'endurance_circles' ? 6 : drillId === 'continuous_endurance' ? 15 : 22,
+        commentPlaceholder: 'Breathing, forearm comfort, footwork note for this set',
+      };
+    case 'moves_300':
+      return {
+        itemLabel: 'Set',
+        defaultCount: 3,
+        outcomes: ['Pump ≤ 3', 'Pump 4+'],
+        gradeLabel: 'Terrain / Wall',
+        gradePlaceholder: 'e.g. Vertical jugs',
+        hasMoves: true,
+        defaultMoves: 100,
+        commentPlaceholder: 'Move flow and pacing across the 100 moves',
+      };
+    case 'boulder_4x4_bible':
+    case 'boulder_4x4_horst':
+      return {
+        itemLabel: 'Boulder',
+        defaultCount: 4,
+        outcomes: ['4/4 Clean', '3/4 Reps', 'Fell Early'],
+        gradeLabel: 'Boulder Grade',
+        gradePlaceholder: 'e.g. V3',
+        commentPlaceholder: 'Pump by rep 4 and rest timing on this boulder',
+      };
+    case 'moonboard':
+    case 'prepared_limit':
+    case 'max_bouldering':
+    case 'boulder_pyramid':
+    case 'themed_bouldering':
+    case 'lockoff_tension':
+      return {
+        itemLabel: 'Boulder',
+        defaultCount: drillId === 'boulder_pyramid' ? 5 : 3,
+        outcomes: ['Flash', 'Sent', 'Project'],
+        gradeLabel: 'Grade',
+        gradePlaceholder: 'e.g. V5',
+        hasTries: true,
+        commentPlaceholder: 'Crux move, body tension, or what unlocked it',
+      };
+    case 'crux_projecting':
+      return {
+        itemLabel: 'Attempt',
+        defaultCount: 3,
+        outcomes: ['Sent / RP', 'Low Falls', 'Hung / Beta'],
+        gradeLabel: 'Route Grade',
+        gradePlaceholder: 'e.g. 7a',
+        hasTries: true,
+        commentPlaceholder: 'Highpoint, crux beta check, or rest efficiency',
+      };
+    case 'yoyo_routes':
+      return {
+        itemLabel: 'Set',
+        defaultCount: 3,
+        outcomes: ['Clean Yo-Yo', 'Stopped Downclimb', 'Fell'],
+        gradeLabel: 'Lead Grade',
+        gradePlaceholder: 'e.g. 6a+',
+        secondaryGradeLabel: 'TR Grade',
+        secondaryGradePlaceholder: 'e.g. 6b',
+        commentPlaceholder: 'Downclimb control and top-rope lap feel',
+      };
+    default:
+      return {
+        itemLabel: 'Route',
+        defaultCount: 4,
+        outcomes: ['Clean / Sent', 'Hung / Worked', 'Fell'],
+        gradeLabel: 'Grade',
+        gradePlaceholder: 'e.g. 6b',
+        commentPlaceholder: 'Key beta, clips, or how your forearms felt',
+      };
+  }
+}
+
 export function findMethodMeta(drillId: string | null | undefined): MethodDefinition | undefined {
   if (!drillId) return undefined;
   for (const list of Object.values(CLIMBING_METHODS_BY_TYPE)) {

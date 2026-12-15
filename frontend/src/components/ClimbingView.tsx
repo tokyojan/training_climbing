@@ -199,9 +199,36 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                       )}
                     </div>
                   </div>
-                  {s.grades_summary && (
+                  {s.grades_summary && (!s.set_logs || s.set_logs.length === 0) && (
                     <div className="mt-2 text-xs text-slate-400">
                       Grades: <span className="text-slate-200">{s.grades_summary}</span>
+                    </div>
+                  )}
+                  {s.set_logs && s.set_logs.length > 0 && (
+                    <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {s.set_logs.map((sl) => (
+                        <div
+                          key={sl.set_num}
+                          className="rounded-xl border border-slate-800/80 bg-slate-950/60 px-3 py-2 text-xs text-slate-300"
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[11px] font-bold text-emerald-300">
+                              Set {sl.set_num}
+                            </span>
+                            {sl.grade && <strong className="text-white">{sl.grade}</strong>}
+                            {sl.secondary_grade && <span className="text-slate-400">/ {sl.secondary_grade}</span>}
+                            {sl.duration_min ? <span className="text-cyan-300">{sl.duration_min}m</span> : null}
+                            {sl.max_hold ? <span className="text-emerald-300">Hold #{sl.max_hold}</span> : null}
+                            {sl.tries ? <span className="text-slate-400">{sl.tries} tries</span> : null}
+                            {sl.outcome && (
+                              <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[11px] font-medium text-cyan-200">
+                                {sl.outcome}
+                              </span>
+                            )}
+                          </div>
+                          {sl.comment && <div className="mt-1 text-[11px] text-slate-400">{sl.comment}</div>}
+                        </div>
+                      ))}
                     </div>
                   )}
                   <p className="mt-2 whitespace-pre-line text-xs leading-relaxed text-slate-300">

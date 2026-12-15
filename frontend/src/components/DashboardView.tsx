@@ -217,7 +217,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {c.rpe && <span className="text-amber-300">RPE {c.rpe}</span>}
                   {c.peak_pump && <span className="text-rose-300">Pump {c.peak_pump}/10</span>}
                 </div>
-                <p className="mt-1 whitespace-pre-line text-slate-400">{c.raw_notes}</p>
+                {c.set_logs && c.set_logs.length > 0 ? (
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">
+                    {c.set_logs.map((sl) => (
+                      <span
+                        key={sl.set_num}
+                        className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300"
+                      >
+                        <strong className="text-emerald-300">S{sl.set_num}</strong> {sl.grade || ''}
+                        {sl.outcome ? ` · ${sl.outcome}` : ''}
+                        {sl.comment ? ` — ${sl.comment}` : ''}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 whitespace-pre-line text-slate-400">{c.raw_notes}</p>
+                )}
               </div>
             ))}
           </div>
@@ -246,7 +261,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </span>
                   </div>
                 </div>
-                <p className="mt-1 line-clamp-2 text-xs text-slate-400">{s.raw_notes}</p>
+                {s.set_logs && s.set_logs.length > 0 ? (
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {s.set_logs.slice(0, 4).map((sl) => (
+                      <span
+                        key={sl.set_num}
+                        className="rounded bg-slate-950/80 px-1.5 py-0.5 text-[11px] text-slate-300"
+                      >
+                        S{sl.set_num}: {sl.grade || '-'} {sl.outcome ? `(${sl.outcome})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="mt-1 line-clamp-2 text-xs text-slate-400">{s.raw_notes}</p>
+                )}
               </div>
             ))}
           </div>

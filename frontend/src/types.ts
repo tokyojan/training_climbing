@@ -73,6 +73,18 @@ export interface WatchWorkout {
   indoor: number | null;
 }
 
+export interface ClimbingSetLog {
+  set_num: number;
+  grade: string;
+  secondary_grade?: string;
+  outcome: string;
+  duration_min?: number | null;
+  max_hold?: number | null;
+  moves?: number | null;
+  tries?: number | null;
+  comment: string;
+}
+
 export interface ClimbingSession {
   external_id: string;
   date: string;
@@ -103,6 +115,7 @@ export interface ClimbingSession {
   arc_minutes: number | null;
   green_circuit_max_hold: number | null;
   grades_summary: string | null;
+  set_logs?: ClimbingSetLog[];
   raw_notes: string;
   watch_segments?: WatchWorkout[];
   watch_duration_min?: number | null;
@@ -200,6 +213,8 @@ export interface PlannedWeek {
     sleep_ok?: number | null;
     watch_sleep_score?: number | null;
     arc_minutes: number | null;
+    grades_summary?: string | null;
+    set_logs?: ClimbingSetLog[];
     raw_notes: string;
   }>;
   actual_finger?: Array<{
@@ -335,4 +350,14 @@ export interface AppSettings {
   model_slug_carbon_high: string;
   model_slug_neon: string;
   model_slug_opus: string;
+}
+
+export interface SyncStatus {
+  inbox_dir: string;
+  icloud_inbox_dir: string;
+  icloud_active: boolean;
+  shared_bundle_path: string;
+  auto_watch_interval_sec: number;
+  last_ingested_at: string;
+  last_ingested_summary: Array<{ file: string; summary: string }>;
 }

@@ -175,7 +175,94 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         assert "3 sets" in edited_rows[0]["raw_notes"]
         assert "Overhang" in edited_rows[0]["raw_notes"]
 
-        # 6. Verify Program Adaptation preview -> apply -> undo
+        # 6. Verify structured per-set Double Laps & Spray Circuit logs
+        pwa_sets_payload = {
+            "entries": [
+                {
+                    "id": "v4-double-laps",
+                    "type": "climbing",
+                    "date": "2026-12-15",
+                    "session_type": "Power Endurance",
+                    "drill_type": "double_laps",
+                    "rope_mode": "Lead",
+                    "wall_angle": "Overhang (10–30°)",
+                    "location_style": "Indoor Gym",
+                    "sets_count": 3,
+                    "rest_min": 9,
+                    "rpe": 8,
+                    "peak_pump": 8,
+                    "feeling_strong": 4,
+                    "sleep_ok": True,
+                    "set_logs": [
+                        {"set_num": 1, "grade": "6b+", "outcome": "2/2 Clean", "comment": "Good mid-wall shake"},
+                        {"set_num": 2, "grade": "6b+", "outcome": "2/2 Clean", "comment": "Smooth pacing"},
+                        {"set_num": 3, "grade": "6c", "outcome": "Fell Lap 2", "comment": "Pumped clipping anchor"},
+                    ],
+                    "notes": "",
+                },
+                {
+                    "id": "v4-spray-circuit",
+                    "type": "climbing",
+                    "date": "2026-12-16",
+                    "session_type": "Power Endurance",
+                    "drill_type": "spray_circuit",
+                    "rope_mode": "Spray Wall",
+                    "rpe": 8,
+                    "peak_pump": 8,
+                    "feeling_strong": 4,
+                    "set_logs": [
+                        {"set_num": 1, "grade": "Benchmark", "max_hold": 41, "outcome": "Highpoint", "comment": "Slipped on 42"},
+                        {"set_num": 2, "grade": "Benchmark", "max_hold": 45, "outcome": "Finished", "comment": "Clean topout"},
+                    ],
+                    "notes": "",
+                },
+            ]
+        }
+        _, set_c_rows = parse_pwa_payload(pwa_sets_payload)
+        upsert_climbing_sessions(conn, set_c_rows)
+        dl_row = conn.execute(
+            "SELECT grades_summary, sets_json, raw_notes FROM climbing_sessions WHERE external_id = 'pwa-v4-double-laps'"
+        ).fetchone()
+        assert "S1: 6b+ (2/2 Clean)" in dl_row["grades_summary"]
+        assert "S3: 6c (Fell Lap 2)" in dl_row["grades_summary"]
+        assert "Pumped clipping anchor" in dl_row["raw_notes"]
+        assert len(json.loads(dl_row["sets_json"])) == 3
+
+        sc_row = conn.execute(
+            "SELECT green_circuit_max_hold FROM climbing_sessions WHERE external_id = 'pwa-v4-spray-circuit'"
+        ).fetchone()
+        assert sc_row["green_circuit_max_hold"] == 45
+
+        ctx_with_sets = build_coach_context_pack(conn, compact=True)
+        assert "SetDetail=[" in ctx_with_sets
+        assert "6b+(2/2 Clean)" in ctx_with_sets
+
+        # 7. Verify Apple Watch Shortcut JSON (climblog-health-v1 + EU comma decimals) via inbox sync
+        shortcut_inbox = tmp_path / "shortcut_inbox"
+        shortcut_inbox.mkdir(parents=True, exist_ok=True)
+        shortcut_payload = {
+            "schema": "climblog-health-v1",
+            "date": "2026-12-16",
+            "sleep_hours": "7,5",
+            "sleep_deep_min": 88,
+            "sleep_rem_min": 102,
+            "sleep_awake_min": 12,
+            "hrv_ms": "61,4 ms",
+            "rhr_bpm": "48 bpm",
+            "body_mass_kg": "68,2",
+        }
+        (shortcut_inbox / "health-2026-12-16.json").write_text(json.dumps(shortcut_payload), encoding="utf-8")
+        sync_health_res = sync_all_sources(conn, project_root=PROJECT_ROOT, inbox_dir=shortcut_inbox)
+        assert sync_health_res["health_days_upserted"] == 1
+        h_row = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-16'").fetchone()
+        assert h_row is not None
+        assert h_row["sleep_total_min"] == 450.0
+        assert h_row["hrv_ms"] == 61.4
+        assert h_row["rhr_bpm"] == 48.0
+        h_series = compute_health_readiness_series(conn, limit=None)
+        assert any(x["date"] == "2026-12-16" and x["sleep_score"] is not None for x in h_series["series"])
+
+        # 8. Verify Program Adaptation preview -> apply -> undo
         preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
         assert preview["proposed_weeks"]
         applied = apply_program_adaptation(conn, preview["proposed_weeks"], "Test adapt", preview["model_used"])
@@ -239,11 +326,19 @@ def test_privacy_and_security_hardening() -> None:
         )
         assert r_good.headers.get("access-control-allow-origin") == "http://127.0.0.1:8000"
 
-        # Relative inbox path instead of exposing /Users/<name>
+        # Relative inbox & sync status paths instead of exposing /Users/<name>
         r_set = client.get("/api/settings")
         assert r_set.status_code == 200
         assert r_set.json()["inbox_dir"] == "data/inbox"
         assert "/Users/" not in r_set.json()["inbox_dir"]
+        assert "/Users/" not in r_set.json()["icloud_inbox_dir"]
+
+        r_sync_st = client.get("/api/sync/status")
+        assert r_sync_st.status_code == 200
+        st_json = r_sync_st.json()
+        assert st_json["auto_watch_interval_sec"] >= 5
+        assert "/Users/" not in st_json["icloud_inbox_dir"]
+        assert "/Users/" not in st_json["shared_bundle_path"]
 
     # Privacy scan across tracked source files and compiled docs bundle
     blocked_parts = [
@@ -282,7 +377,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v4" in docs_sw
+    assert "climblog-pwa-v5" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html

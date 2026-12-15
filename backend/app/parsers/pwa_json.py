@@ -55,16 +55,101 @@ def _format_structured_finger_notes(item: dict[str, Any]) -> str:
     return f"{prefix} {raw}" if raw else prefix
 
 
-def _format_structured_climbing_notes(item: dict[str, Any], drill_label: str) -> str:
+def _normalize_set_logs(raw_sets: Any) -> list[dict[str, Any]]:
+    """Normalize per-set structured logs from phone or web climbing payloads."""
+    if isinstance(raw_sets, str) and raw_sets.strip():
+        try:
+            raw_sets = json.loads(raw_sets)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw_sets, list):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, s in enumerate(raw_sets, start=1):
+        if not isinstance(s, dict):
+            continue
+        grade = str(s.get("grade") or "").strip()
+        sec_grade = str(s.get("secondary_grade") or "").strip()
+        outcome = str(s.get("outcome") or "").strip()
+        comment = str(s.get("comment") or "").strip()
+        dur = _opt_float(s.get("duration_min"))
+        hold = _opt_int(s.get("max_hold"))
+        moves = _opt_int(s.get("moves"))
+        tries = _opt_int(s.get("tries"))
+        if not any([grade, sec_grade, outcome, comment, dur is not None, hold is not None, moves is not None, tries is not None]):
+            continue
+        item: dict[str, Any] = {
+            "set_num": _opt_int(s.get("set_num")) or idx,
+            "grade": grade,
+            "outcome": outcome,
+            "comment": comment,
+        }
+        if sec_grade:
+            item["secondary_grade"] = sec_grade
+        if dur is not None:
+            item["duration_min"] = dur
+        if hold is not None:
+            item["max_hold"] = hold
+        if moves is not None:
+            item["moves"] = moves
+        if tries is not None:
+            item["tries"] = tries
+        normalized.append(item)
+    return normalized
+
+
+def _format_set_line(s: dict[str, Any]) -> str:
+    bits: list[str] = []
+    if s.get("grade"):
+        g = f"{s['grade']} + {s['secondary_grade']}" if s.get("secondary_grade") else s["grade"]
+        bits.append(g)
+    if s.get("duration_min") is not None:
+        bits.append(f"{s['duration_min']:g}m")
+    if s.get("max_hold") is not None:
+        bits.append(f"Hold #{s['max_hold']}")
+    if s.get("moves") is not None:
+        bits.append(f"{s['moves']} moves")
+    if s.get("tries") is not None:
+        bits.append(f"{s['tries']} tries")
+    if s.get("outcome"):
+        bits.append(f"({s['outcome']})")
+    head = f"S{s['set_num']}: {' '.join(bits)}".strip() if bits else f"S{s['set_num']}"
+    return f"{head} — {s['comment']}" if s.get("comment") else head
+
+
+def _derive_grades_summary(set_logs: list[dict[str, Any]]) -> str:
+    parts: list[str] = []
+    for s in set_logs:
+        g = s.get("grade") or ""
+        if s.get("secondary_grade"):
+            g = f"{g} / {s['secondary_grade']}" if g else s["secondary_grade"]
+        out = s.get("outcome") or ""
+        if g and out:
+            parts.append(f"S{s['set_num']}: {g} ({out})")
+        elif g:
+            parts.append(f"S{s['set_num']}: {g}")
+        elif out:
+            parts.append(f"S{s['set_num']}: {out}")
+    return " · ".join(parts)
+
+
+def _format_structured_climbing_notes(
+    item: dict[str, Any],
+    drill_label: str,
+    set_logs: list[dict[str, Any]],
+    sets_count: int | None,
+    arc_minutes: float | None,
+) -> str:
     raw = str(item.get("notes") or "").strip()
-    if raw.startswith("["):
+    if raw.startswith("[") and not set_logs:
         return raw
     parts: list[str] = []
     if drill_label:
         parts.append(drill_label)
-    sets_count = _opt_int(item.get("sets_count"))
+    loc = str(item.get("location_style") or "").strip()
+    if loc and loc not in parts:
+        parts.append(loc)
     rest_min = _opt_float(item.get("rest_min"))
-    arc_minutes = _opt_float(item.get("arc_minutes"))
     if sets_count is not None:
         s_txt = f"{sets_count} sets"
         if rest_min is not None:
@@ -86,10 +171,10 @@ def _format_structured_climbing_notes(item: dict[str, Any], drill_label: str) ->
     dev = str(item.get("deviation_reason") or "").strip()
     if dev:
         parts.append(f"Changed: {dev}")
-    if not parts:
-        return raw
-    prefix = f"[{' · '.join(parts)}]"
-    return f"{prefix} {raw}" if raw else prefix
+    prefix = f"[{' · '.join(parts)}]" if parts else ""
+    set_str = " | ".join(_format_set_line(s) for s in set_logs) if set_logs else ""
+    body_parts = [p for p in [prefix, set_str, raw] if p]
+    return "\n".join(body_parts) if (prefix and set_str) else " ".join(body_parts)
 
 
 def _iso_week_code(date_str: str) -> str:
@@ -179,7 +264,23 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
             if not category:
                 category = f"{stype} · {drill_label or 'Session'}" + (f" ({rope_mode})" if rope_mode else "")
 
-            notes = _format_structured_climbing_notes(item, drill_label)
+            set_logs = _normalize_set_logs(item.get("set_logs") or item.get("sets_json"))
+            sets_count = _opt_int(item.get("sets_count")) or (len(set_logs) if set_logs else None)
+            arc_minutes = _opt_float(item.get("arc_minutes"))
+            if arc_minutes is None:
+                set_durs = [s["duration_min"] for s in set_logs if s.get("duration_min") is not None]
+                if set_durs:
+                    arc_minutes = round(sum(set_durs), 1)
+            max_hold = _opt_int(item.get("green_circuit_max_hold"))
+            if max_hold is None:
+                set_holds = [s["max_hold"] for s in set_logs if s.get("max_hold") is not None]
+                if set_holds:
+                    max_hold = max(set_holds)
+            grades_summary = str(item.get("grades_summary") or "").strip()
+            if not grades_summary and set_logs:
+                grades_summary = _derive_grades_summary(set_logs)
+
+            notes = _format_structured_climbing_notes(item, drill_label, set_logs, sets_count, arc_minutes)
             fs = _opt_int(item.get("feeling_strong"))
             climbing_rows.append(
                 {
@@ -204,14 +305,15 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
                     "is_deload": 1 if item.get("is_deload") else 0,
                     "warmup_ok": 1 if item.get("warmup_ok", True) else 0,
                     "technique_cue": item.get("technique_cue") or None,
-                    "sets_count": _opt_int(item.get("sets_count")),
+                    "sets_count": sets_count,
                     "rest_min": _opt_float(item.get("rest_min")),
                     "adherence_status": item.get("adherence_status") or None,
                     "deviation_reason": item.get("deviation_reason") or None,
                     "primary_limiter": None,
-                    "arc_minutes": _opt_float(item.get("arc_minutes")),
-                    "green_circuit_max_hold": _opt_int(item.get("green_circuit_max_hold")),
-                    "grades_summary": str(item.get("grades_summary") or ""),
+                    "arc_minutes": arc_minutes,
+                    "green_circuit_max_hold": max_hold,
+                    "grades_summary": grades_summary,
+                    "sets_json": json.dumps(set_logs, ensure_ascii=False) if set_logs else None,
                     "raw_notes": notes,
                 }
             )

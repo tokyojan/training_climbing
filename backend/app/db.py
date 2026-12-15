@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS climbing_sessions (
     arc_minutes REAL,
     green_circuit_max_hold INTEGER,
     grades_summary TEXT,
+    sets_json TEXT,
     tendon_left INTEGER DEFAULT 0,
     tendon_right INTEGER DEFAULT 0,
     pain_flag INTEGER DEFAULT 0,
@@ -279,6 +280,7 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         _ensure_column(conn, "climbing_sessions", "rest_min", "REAL")
         _ensure_column(conn, "climbing_sessions", "adherence_status", "TEXT")
         _ensure_column(conn, "climbing_sessions", "deviation_reason", "TEXT")
+        _ensure_column(conn, "climbing_sessions", "sets_json", "TEXT")
 
 
 def get_ingested_file(conn: sqlite3.Connection, file_key: str) -> sqlite3.Row | None:
@@ -446,7 +448,7 @@ def upsert_climbing_sessions(conn: sqlite3.Connection, rows: Iterable[dict[str, 
         category, location_style, duration_min, rpe, peak_pump,
         feeling_strong, sleep_ok, watch_sleep_score, is_deload, warmup_ok,
         technique_cue, sets_count, rest_min, adherence_status, deviation_reason,
-        primary_limiter, arc_minutes, green_circuit_max_hold, grades_summary,
+        primary_limiter, arc_minutes, green_circuit_max_hold, grades_summary, sets_json,
         tendon_left, tendon_right, pain_flag, raw_notes
     ) VALUES (
         :external_id, :date, :week_code, :weekday, :source,
@@ -454,7 +456,7 @@ def upsert_climbing_sessions(conn: sqlite3.Connection, rows: Iterable[dict[str, 
         :category, :location_style, :duration_min, :rpe, :peak_pump,
         :feeling_strong, :sleep_ok, :watch_sleep_score, :is_deload, :warmup_ok,
         :technique_cue, :sets_count, :rest_min, :adherence_status, :deviation_reason,
-        :primary_limiter, :arc_minutes, :green_circuit_max_hold, :grades_summary,
+        :primary_limiter, :arc_minutes, :green_circuit_max_hold, :grades_summary, :sets_json,
         0, 0, 0, :raw_notes
     )
     ON CONFLICT(external_id) DO UPDATE SET
@@ -486,6 +488,7 @@ def upsert_climbing_sessions(conn: sqlite3.Connection, rows: Iterable[dict[str, 
         arc_minutes = excluded.arc_minutes,
         green_circuit_max_hold = excluded.green_circuit_max_hold,
         grades_summary = excluded.grades_summary,
+        sets_json = COALESCE(excluded.sets_json, climbing_sessions.sets_json),
         tendon_left = 0,
         tendon_right = 0,
         pain_flag = 0,
@@ -509,6 +512,7 @@ def upsert_climbing_sessions(conn: sqlite3.Connection, rows: Iterable[dict[str, 
             "adherence_status": None,
             "deviation_reason": None,
             "primary_limiter": None,
+            "sets_json": None,
             **r,
         }
         for r in rows

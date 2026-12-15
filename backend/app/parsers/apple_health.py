@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
@@ -259,60 +261,143 @@ def ingest_health_xml(xml_path: Path | str, min_date: str = MIN_DATE_PREFIX) -> 
         return _parse_export_xml_stream(stream, min_date=min_date)
 
 
+def _flex_float(val: Any) -> float | None:
+    """Parse floats forgivingly across EU/US locales, unit suffixes, or '7h 30m' strings."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        num = float(val)
+        return num if math.isfinite(num) else None
+    s = str(val).strip()
+    if not s:
+        return None
+    hm = re.match(r"^\s*(\d+)\s*h(?:ours?|rs?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?\s*$", s, re.IGNORECASE)
+    if hm:
+        hrs = float(hm.group(1))
+        mins = float(hm.group(2) or 0)
+        return round(hrs * 60.0 + mins, 1)
+    cleaned = s.replace(",", ".")
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+    if not m:
+        return None
+    try:
+        num = float(m.group(0))
+        return num if math.isfinite(num) else None
+    except ValueError:
+        return None
+
+
+def _normalize_shortcut_day(row: dict[str, Any]) -> dict[str, Any] | None:
+    raw_date = str(row.get("date") or "").strip()
+    if not raw_date:
+        return None
+    day_date = raw_date[:10]
+
+    sleep_total = _flex_float(row.get("sleep_total_min"))
+    if sleep_total is None:
+        sleep_hrs = _flex_float(row.get("sleep_hours"))
+        if sleep_hrs is not None:
+            sleep_total = round(sleep_hrs * 60.0, 1)
+
+    def _mins_or_hrs(min_key: str, hrs_key: str) -> float | None:
+        v = _flex_float(row.get(min_key))
+        if v is not None:
+            return v
+        h = _flex_float(row.get(hrs_key))
+        return round(h * 60.0, 1) if h is not None else None
+
+    return {
+        "date": day_date,
+        "sleep_total_min": sleep_total,
+        "sleep_deep_min": _mins_or_hrs("sleep_deep_min", "sleep_deep_hours"),
+        "sleep_rem_min": _mins_or_hrs("sleep_rem_min", "sleep_rem_hours"),
+        "sleep_core_min": _mins_or_hrs("sleep_core_min", "sleep_core_hours"),
+        "sleep_awake_min": _mins_or_hrs("sleep_awake_min", "sleep_awake_hours"),
+        "sleep_score": _flex_float(row.get("sleep_score")),
+        "sleep_source": str(row.get("sleep_source") or "Apple Watch Shortcut"),
+        "bedtime_local": row.get("bedtime_local"),
+        "wake_local": row.get("wake_local"),
+        "timezone": row.get("timezone"),
+        "hrv_ms": _flex_float(row.get("hrv_ms")),
+        "hrv_overnight_ms": _flex_float(row.get("hrv_overnight_ms")),
+        "rhr_bpm": _flex_float(row.get("rhr_bpm")),
+        "resp_rate": _flex_float(row.get("resp_rate")),
+        "body_mass_kg": _flex_float(row.get("body_mass_kg")),
+        "body_fat_pct": _flex_float(row.get("body_fat_pct")),
+        "lean_mass_kg": _flex_float(row.get("lean_mass_kg")),
+    }
+
+
+def _normalize_workout_row(w: dict[str, Any]) -> dict[str, Any] | None:
+    st_raw = w.get("start_time") or w.get("start")
+    if not st_raw:
+        return None
+    st = str(st_raw)
+    act = str(w.get("activity_type") or w.get("name") or "Climbing")
+    return {
+        "external_id": w.get("external_id") or f"json-{act.lower()}-{st[:19]}",
+        "date": st[:10],
+        "start_time": st[:19],
+        "activity_type": act,
+        "duration_min": _flex_float(w.get("duration_min") or w.get("duration")),
+        "active_kcal": _flex_float(w.get("active_kcal")),
+        "hr_avg": _flex_float(w.get("hr_avg")),
+        "hr_min": _flex_float(w.get("hr_min")),
+        "hr_max": _flex_float(w.get("hr_max")),
+        "temp_c": _flex_float(w.get("temp_c")),
+        "humidity_pct": _flex_float(w.get("humidity_pct")),
+        "timezone": w.get("timezone"),
+        "indoor": w.get("indoor"),
+    }
+
+
 def parse_incremental_health_json(path: Path | str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse incremental health JSON from iOS Shortcut or Health Auto Export."""
+    """Parse incremental health JSON from iOS Shortcut, bundle, or Health Auto Export."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return parse_incremental_health_payload(data)
+
+
+def parse_incremental_health_payload(data: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Parse parsed health JSON dict/list from iOS Shortcut or Health Auto Export."""
     daily_rows: list[dict[str, Any]] = []
     workout_rows: list[dict[str, Any]] = []
 
-    if isinstance(data, dict) and "daily_health" in data:
-        for row in data.get("daily_health", []):
-            if not row.get("date"):
-                continue
-            daily_rows.append(
-                {
-                    "date": str(row["date"])[:10],
-                    "sleep_total_min": row.get("sleep_total_min"),
-                    "sleep_deep_min": row.get("sleep_deep_min"),
-                    "sleep_rem_min": row.get("sleep_rem_min"),
-                    "sleep_core_min": row.get("sleep_core_min"),
-                    "sleep_awake_min": row.get("sleep_awake_min"),
-                    "sleep_source": row.get("sleep_source", "iOS Shortcut"),
-                    "bedtime_local": row.get("bedtime_local"),
-                    "wake_local": row.get("wake_local"),
-                    "timezone": row.get("timezone"),
-                    "hrv_ms": row.get("hrv_ms"),
-                    "hrv_overnight_ms": row.get("hrv_overnight_ms"),
-                    "rhr_bpm": row.get("rhr_bpm"),
-                    "resp_rate": row.get("resp_rate"),
-                    "body_mass_kg": row.get("body_mass_kg"),
-                    "body_fat_pct": row.get("body_fat_pct"),
-                    "lean_mass_kg": row.get("lean_mass_kg"),
-                }
-            )
+    if isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict):
+                norm = _normalize_shortcut_day(row)
+                if norm:
+                    daily_rows.append(norm)
+        return daily_rows, workout_rows
+
+    if not isinstance(data, dict):
+        return daily_rows, workout_rows
+
+    if isinstance(data.get("daily_health"), list) or isinstance(data.get("days"), list):
+        day_list = data.get("daily_health") if isinstance(data.get("daily_health"), list) else data.get("days", [])
+        for row in day_list:
+            if isinstance(row, dict):
+                norm = _normalize_shortcut_day(row)
+                if norm:
+                    daily_rows.append(norm)
         for w in data.get("workouts", []):
-            if not w.get("start_time"):
-                continue
-            st = str(w["start_time"])
-            act = str(w.get("activity_type") or "Climbing")
-            workout_rows.append(
-                {
-                    "external_id": w.get("external_id") or f"json-{act.lower()}-{st[:19]}",
-                    "date": st[:10],
-                    "start_time": st[:19],
-                    "activity_type": act,
-                    "duration_min": w.get("duration_min"),
-                    "active_kcal": w.get("active_kcal"),
-                    "hr_avg": w.get("hr_avg"),
-                    "hr_min": w.get("hr_min"),
-                    "hr_max": w.get("hr_max"),
-                    "temp_c": w.get("temp_c"),
-                    "humidity_pct": w.get("humidity_pct"),
-                    "timezone": w.get("timezone"),
-                    "indoor": w.get("indoor"),
-                }
-            )
-    elif isinstance(data, dict) and "data" in data and isinstance(data["data"], dict):
+            if isinstance(w, dict):
+                nw = _normalize_workout_row(w)
+                if nw:
+                    workout_rows.append(nw)
+    elif data.get("date") and (
+        any(k in data for k in ("sleep_total_min", "sleep_hours", "sleep_score", "hrv_ms", "hrv_overnight_ms", "rhr_bpm", "body_mass_kg"))
+        or data.get("schema") == "climblog-health-v1"
+    ):
+        norm = _normalize_shortcut_day(data)
+        if norm:
+            daily_rows.append(norm)
+        for w in data.get("workouts", []):
+            if isinstance(w, dict):
+                nw = _normalize_workout_row(w)
+                if nw:
+                    workout_rows.append(nw)
+    elif isinstance(data.get("data"), dict):
         # Health Auto Export format
         metrics = data["data"].get("metrics", [])
         by_day: dict[str, dict[str, Any]] = {}
@@ -325,22 +410,38 @@ def parse_incremental_health_json(path: Path | str) -> tuple[list[dict[str, Any]
                 rec = by_day.setdefault(day, {"date": day})
                 if "sleep" in name:
                     if "deep" in pt:
-                        rec["sleep_deep_min"] = round(float(pt["deep"]) * 60, 1)
+                        deep_h = _flex_float(pt["deep"])
+                        if deep_h is not None:
+                            rec["sleep_deep_min"] = round(deep_h * 60, 1)
                     if "rem" in pt:
-                        rec["sleep_rem_min"] = round(float(pt["rem"]) * 60, 1)
+                        rem_h = _flex_float(pt["rem"])
+                        if rem_h is not None:
+                            rec["sleep_rem_min"] = round(rem_h * 60, 1)
                     if "core" in pt:
-                        rec["sleep_core_min"] = round(float(pt["core"]) * 60, 1)
+                        core_h = _flex_float(pt["core"])
+                        if core_h is not None:
+                            rec["sleep_core_min"] = round(core_h * 60, 1)
+                    if "awake" in pt:
+                        aw_h = _flex_float(pt["awake"])
+                        if aw_h is not None:
+                            rec["sleep_awake_min"] = round(aw_h * 60, 1)
                     if "asleep" in pt:
-                        rec["sleep_total_min"] = round(float(pt["asleep"]) * 60, 1)
+                        asleep_h = _flex_float(pt["asleep"])
+                        if asleep_h is not None:
+                            rec["sleep_total_min"] = round(asleep_h * 60, 1)
                     rec["sleep_source"] = "Health Auto Export"
                 elif "heart_rate_variability" in name:
-                    rec["hrv_ms"] = float(pt.get("qty") or 0) or None
+                    v = _flex_float(pt.get("qty"))
+                    rec["hrv_ms"] = v if v and v > 0 else None
                 elif "resting_heart_rate" in name:
-                    rec["rhr_bpm"] = float(pt.get("qty") or 0) or None
+                    v = _flex_float(pt.get("qty"))
+                    rec["rhr_bpm"] = v if v and v > 0 else None
                 elif "respiratory_rate" in name:
-                    rec["resp_rate"] = float(pt.get("qty") or 0) or None
+                    v = _flex_float(pt.get("qty"))
+                    rec["resp_rate"] = v if v and v > 0 else None
                 elif "weight" in name or "body_mass" in name:
-                    rec["body_mass_kg"] = float(pt.get("qty") or 0) or None
+                    v = _flex_float(pt.get("qty"))
+                    rec["body_mass_kg"] = v if v and v > 0 else None
         for rec in by_day.values():
             daily_rows.append(
                 {
@@ -350,6 +451,7 @@ def parse_incremental_health_json(path: Path | str) -> tuple[list[dict[str, Any]
                     "sleep_rem_min": rec.get("sleep_rem_min"),
                     "sleep_core_min": rec.get("sleep_core_min"),
                     "sleep_awake_min": rec.get("sleep_awake_min"),
+                    "sleep_score": None,
                     "sleep_source": rec.get("sleep_source"),
                     "bedtime_local": None,
                     "wake_local": None,
@@ -363,5 +465,10 @@ def parse_incremental_health_json(path: Path | str) -> tuple[list[dict[str, Any]
                     "lean_mass_kg": None,
                 }
             )
+        for w in data["data"].get("workouts", []):
+            if isinstance(w, dict):
+                nw = _normalize_workout_row(w)
+                if nw:
+                    workout_rows.append(nw)
 
     return daily_rows, workout_rows

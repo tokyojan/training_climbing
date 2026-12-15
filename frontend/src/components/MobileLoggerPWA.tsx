@@ -31,9 +31,11 @@ import {
   findMethodMeta,
   findOfflineSuggestionForDate,
   FINGER_EXERCISE_CATALOG,
+  getMethodSetConfig,
   initPersistentProgram,
   isCustomProgramLoaded,
   loadOfflineProgram,
+  type MethodSetConfig,
   saveOfflineProgram,
   TECHNIQUE_CUES,
 } from '../lib/methodCatalog';
@@ -41,18 +43,25 @@ import {
   addOfflineEntry,
   buildExportPayloadJson,
   computeIsoWeekCode,
+  consumeUrlHealthHash,
   deleteOfflineEntry,
   exportAndShareEntries,
+  initPersistentHealth,
   initPersistentStorage,
+  loadLastVenues,
   loadOfflineEntries,
+  loadOfflineHealth,
   markAllSynced,
+  parseIncomingHealthPayload,
   PUMP_SCALE_REF,
+  saveLastVenue,
+  saveOfflineHealthDays,
   updateOfflineEntry,
   type OfflineClimbingEntry,
   type OfflineEntry,
   type OfflineFingerEntry,
 } from '../lib/offlineStore';
-import type { DailyHealthRow, ProgramSession, ProgramWeek, SessionPillar } from '../types';
+import type { ClimbingSetLog, DailyHealthRow, ProgramSession, ProgramWeek, SessionPillar } from '../types';
 
 interface MobileLoggerPWAProps {
   isStandalonePwa: boolean;
@@ -87,6 +96,54 @@ function todayIso(): string {
   return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
+function createEmptySetLog(setNum: number, cfg: MethodSetConfig, prev?: ClimbingSetLog): ClimbingSetLog {
+  return {
+    set_num: setNum,
+    grade: prev?.grade || '',
+    secondary_grade: cfg.secondaryGradeLabel ? prev?.secondary_grade || '' : undefined,
+    outcome: cfg.outcomes[0] || '',
+    duration_min: cfg.hasDurationMin ? prev?.duration_min ?? cfg.defaultDurationMin ?? 20 : undefined,
+    max_hold: cfg.hasMaxHold ? null : undefined,
+    moves: cfg.hasMoves ? cfg.defaultMoves ?? 100 : undefined,
+    tries: cfg.hasTries ? 2 : undefined,
+    comment: '',
+  };
+}
+
+function resizeSetLogs(
+  prev: ClimbingSetLog[],
+  targetCount: number,
+  cfg: MethodSetConfig
+): ClimbingSetLog[] {
+  const safeCount = Math.max(1, Math.min(20, Math.round(targetCount) || 1));
+  return Array.from({ length: safeCount }, (_, i) => {
+    const existing = prev[i];
+    if (existing) {
+      return {
+        ...existing,
+        set_num: i + 1,
+        outcome: existing.outcome && cfg.outcomes.includes(existing.outcome) ? existing.outcome : cfg.outcomes[0] || existing.outcome || '',
+        duration_min: cfg.hasDurationMin ? existing.duration_min ?? cfg.defaultDurationMin ?? 20 : existing.duration_min,
+        moves: cfg.hasMoves ? existing.moves ?? cfg.defaultMoves ?? 100 : existing.moves,
+        tries: cfg.hasTries ? existing.tries ?? 2 : existing.tries,
+      };
+    }
+    const seed = prev[prev.length - 1];
+    return createEmptySetLog(i + 1, cfg, seed);
+  });
+}
+
+function summarizeSetLogs(logs: ClimbingSetLog[]): string {
+  const parts: string[] = [];
+  for (const s of logs) {
+    const g = s.secondary_grade ? `${s.grade} / ${s.secondary_grade}` : s.grade;
+    if (g && s.outcome) parts.push(`S${s.set_num}: ${g} (${s.outcome})`);
+    else if (g) parts.push(`S${s.set_num}: ${g}`);
+    else if (s.outcome) parts.push(`S${s.set_num}: ${s.outcome}`);
+  }
+  return parts.join(' · ');
+}
+
 export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   isStandalonePwa,
   onDirectSaved,
@@ -96,10 +153,14 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [entries, setEntries] = useState<OfflineEntry[]>(() => loadOfflineEntries());
   const [programWeeks, setProgramWeeks] = useState<ProgramWeek[]>(() => loadOfflineProgram());
   const [customPlanActive, setCustomPlanActive] = useState<boolean>(() => isCustomProgramLoaded());
-  const [healthByDate, setHealthByDate] = useState<Record<string, DailyHealthRow>>({});
+  const [healthByDate, setHealthByDate] = useState<Record<string, DailyHealthRow>>(() => {
+    consumeUrlHealthHash();
+    return loadOfflineHealth();
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [showSyncGuide, setShowSyncGuide] = useState<boolean>(false);
 
   const lastFinger = entries.find((e): e is OfflineFingerEntry => e.type === 'finger');
 
@@ -136,20 +197,21 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
 
   // Climbing State
+  const initialVenues = useMemo(() => loadLastVenues(), []);
   const [cDate, setCDate] = useState(todayIso);
   const [cType, setCType] = useState<SessionPillar>('Endurance');
   const [cDrill, setCDrill] = useState<string>('arc');
   const [cRopeMode, setCRopeMode] = useState<string>('Auto-Belay');
   const [cWallAngle, setCWallAngle] = useState<string>('Vertical / Slab');
   const [cSessionEnding, setCSessionEnding] = useState<string>('Completed all sets');
-  const [cLocation, setCLocation] = useState<string>('Gym');
+  const [cIndoor, setCIndoor] = useState<boolean>(true);
+  const [cVenueName, setCVenueName] = useState<string>(initialVenues.indoor);
   const [cDuration, setCDuration] = useState<number>(60);
-  const [cArcSets, setCArcSets] = useState<number>(2);
-  const [cArcMinPerSet, setCArcMinPerSet] = useState<number>(24);
-  const [cSetsCount, setCSetsCount] = useState<number>(3);
-  const [cRestMin, setCRestMin] = useState<number>(9);
-  const [cGreenHold, setCGreenHold] = useState<string>('');
-  const [cGrades, setCGrades] = useState<string>('');
+  const [cSetsCount, setCSetsCount] = useState<number>(2);
+  const [cRestMin, setCRestMin] = useState<number>(8);
+  const [cSetLogs, setCSetLogs] = useState<ClimbingSetLog[]>(() =>
+    resizeSetLogs([], 2, getMethodSetConfig('arc'))
+  );
   const [cRpe, setCRpe] = useState<number>(7);
   const [cPump, setCPump] = useState<number>(5);
   const [cFeelingStrong, setCFeelingStrong] = useState<number>(3);
@@ -164,10 +226,13 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [cNotes, setCNotes] = useState<string>('');
   const [showMethodDetails, setShowMethodDetails] = useState<boolean>(false);
 
-  // Hydrate persistent storage & load live program when running on Mac
+  // Hydrate persistent storage & load live program / Watch health when running on Mac or PWA
   useEffect(() => {
     void initPersistentStorage().then((restored) => {
       if (restored && restored.length > 0) setEntries(restored);
+    });
+    void initPersistentHealth().then((restoredHealth) => {
+      if (restoredHealth) setHealthByDate((prev) => ({ ...restoredHealth, ...prev }));
     });
 
     if (isStandalonePwa) {
@@ -192,11 +257,8 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       api
         .getHealthTrends()
         .then((res) => {
-          const map: Record<string, DailyHealthRow> = {};
-          for (const row of res.series) {
-            map[row.date] = row;
-          }
-          setHealthByDate(map);
+          const updated = saveOfflineHealthDays(res.series.slice(-90));
+          setHealthByDate(updated);
         })
         .catch(() => {});
     }
@@ -270,18 +332,49 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     () => availableMethods.find((m) => m.id === cDrill) || availableMethods[0],
     [availableMethods, cDrill]
   );
+  const activeSetConfig = useMemo(() => getMethodSetConfig(activeMethodMeta.id), [activeMethodMeta.id]);
   const activeFingerMeta = useMemo(
     () => findFingerMeta(fProto) || FINGER_EXERCISE_CATALOG[0],
     [fProto]
   );
+
+  const resetSetLogsForDrill = (drillId: string, nextCount?: number) => {
+    const cfg = getMethodSetConfig(drillId);
+    const count = nextCount ?? cfg.defaultCount;
+    setCSetsCount(count);
+    setCSetLogs((prev) => resizeSetLogs(prev.map((s) => ({ ...s, outcome: cfg.outcomes[0] || '' })), count, cfg));
+  };
+
+  const handleSetCountChange = (newCount: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.round(newCount) || 1));
+    setCSetsCount(clamped);
+    setCSetLogs((prev) => resizeSetLogs(prev, clamped, activeSetConfig));
+  };
+
+  const updateSingleSet = (idx: number, patch: Partial<ClimbingSetLog>) => {
+    setCSetLogs((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  const applyFirstGradeToAll = () => {
+    const first = cSetLogs[0];
+    if (!first) return;
+    setCSetLogs((prev) =>
+      prev.map((s) => ({
+        ...s,
+        grade: first.grade,
+        secondary_grade: first.secondary_grade,
+      }))
+    );
+    showToast('Copied Set 1 grade to all sets.');
+  };
 
   const handleSelectSessionType = (newType: SessionPillar) => {
     setCType(newType);
     const first = CLIMBING_METHODS_BY_TYPE[newType][0];
     setCDrill(first.id);
     setCRopeMode(first.ropeModes[0] || 'Lead');
-    if (first.defaultSets) setCSetsCount(first.defaultSets);
     if (first.defaultRestMin) setCRestMin(first.defaultRestMin);
+    resetSetLogsForDrill(first.id);
     setShowMethodDetails(false);
   };
 
@@ -292,9 +385,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       if (!meta.ropeModes.includes(cRopeMode)) {
         setCRopeMode(meta.ropeModes[0] || 'Lead');
       }
-      if (meta.defaultSets) setCSetsCount(meta.defaultSets);
       if (meta.defaultRestMin) setCRestMin(meta.defaultRestMin);
     }
+    resetSetLogsForDrill(drillId);
     setShowMethodDetails(false);
   };
 
@@ -303,6 +396,10 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     () => findOfflineSuggestionForDate(programWeeks, activeDate),
     [programWeeks, activeDate]
   );
+  const latestHealthDay = useMemo(() => {
+    const keys = Object.keys(healthByDate).sort();
+    return keys.length > 0 ? healthByDate[keys[keys.length - 1]] : null;
+  }, [healthByDate]);
   const activeWatchDay = healthByDate[activeDate] || null;
 
   const applyProgramSession = (ps: ProgramSession) => {
@@ -313,11 +410,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     const resolvedDrill = meta ? ps.drill_type : CLIMBING_METHODS_BY_TYPE[ps.session_type][0].id;
     setCDrill(resolvedDrill);
     setCRopeMode(ps.rope_mode || meta?.ropeModes[0] || 'Lead');
+    setCIndoor(ps.rope_mode !== 'Outdoor Lead');
     setCIsDeload(Boolean(ps.is_deload));
     setFIsDeload(Boolean(ps.is_deload));
     if (ps.technique_cue) setCTechniqueCue(ps.technique_cue);
-    if (meta?.defaultSets) setCSetsCount(meta.defaultSets);
     if (meta?.defaultRestMin) setCRestMin(meta.defaultRestMin);
+    resetSetLogsForDrill(resolvedDrill);
     setCAdherence('planned');
     setCChangedMode(false);
     setCDeviationReason('');
@@ -386,22 +484,37 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       setFNotes(entry.notes);
       setTab('finger');
     } else {
+      const cfg = getMethodSetConfig(entry.drill_type);
       setCDate(entry.date);
       setCType(entry.session_type);
       setCDrill(entry.drill_type);
       setCRopeMode(entry.rope_mode);
       setCWallAngle(entry.wall_angle);
       setCSessionEnding(entry.session_ending);
-      setCLocation(entry.location_style);
+      const isOut = entry.indoor === false || entry.location_style?.toLowerCase().includes('outdoor');
+      setCIndoor(!isOut);
+      setCVenueName(entry.venue_name || (!['Gym', 'Outdoor Crag', entry.rope_mode].includes(entry.location_style) ? entry.location_style : ''));
       setCDuration(entry.duration_min);
-      if (entry.arc_minutes && entry.sets_count) {
-        setCArcSets(entry.sets_count);
-        setCArcMinPerSet(Math.max(1, Math.round(entry.arc_minutes / entry.sets_count)));
+      const loadedCount = entry.set_logs?.length || entry.sets_count || cfg.defaultCount;
+      setCSetsCount(loadedCount);
+      if (entry.set_logs && entry.set_logs.length > 0) {
+        setCSetLogs(entry.set_logs);
+      } else {
+        setCSetLogs([
+          {
+            set_num: 1,
+            grade: entry.grades_summary || '',
+            outcome: cfg.outcomes[0] || '',
+            duration_min: entry.arc_minutes && loadedCount ? Math.round(entry.arc_minutes / loadedCount) : undefined,
+            max_hold: entry.green_circuit_max_hold ?? undefined,
+            comment: entry.notes || '',
+          },
+          ...Array.from({ length: Math.max(0, loadedCount - 1) }, (_, idx) =>
+            createEmptySetLog(idx + 2, cfg)
+          ),
+        ]);
       }
-      if (entry.sets_count) setCSetsCount(entry.sets_count);
       if (entry.rest_min !== null) setCRestMin(entry.rest_min);
-      setCGreenHold(entry.green_circuit_max_hold != null ? String(entry.green_circuit_max_hold) : '');
-      setCGrades(entry.grades_summary);
       setCRpe(entry.rpe);
       setCPump(entry.peak_pump);
       setCFeelingStrong(entry.feeling_strong);
@@ -413,7 +526,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       setCAdherence(entry.adherence_status);
       setCChangedMode(entry.adherence_status === 'changed');
       setCDeviationReason(entry.deviation_reason || '');
-      setCNotes(entry.notes);
+      setCNotes('');
       setTab('climbing');
     }
     showToast('Loaded saved workout for editing.');
@@ -481,12 +594,32 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleSaveClimbing = async () => {
-    const arcTotal = activeMethodMeta.showArcSets ? cArcSets * cArcMinPerSet : null;
-    const setsToSave = activeMethodMeta.showArcSets
-      ? cArcSets
-      : activeMethodMeta.showSetsRest
-      ? cSetsCount
-      : null;
+    const cleanSets = cSetLogs.map((s, idx) => ({
+      ...s,
+      set_num: idx + 1,
+      grade: s.grade.trim(),
+      secondary_grade: s.secondary_grade?.trim(),
+      comment: s.comment.trim(),
+    }));
+    const setDurs = cleanSets
+      .map((s) => s.duration_min)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    const arcTotal =
+      activeSetConfig.hasDurationMin && setDurs.length > 0
+        ? Math.round(setDurs.reduce((a, b) => a + b, 0) * 10) / 10
+        : null;
+    const setHolds = cleanSets
+      .map((s) => s.max_hold)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    const derivedMaxHold = setHolds.length > 0 ? Math.max(...setHolds) : null;
+    const derivedGrades = summarizeSetLogs(cleanSets);
+    const venueLabel = cVenueName.trim()
+      ? `${cIndoor ? 'Gym' : 'Crag'}: ${cVenueName.trim()}`
+      : cIndoor
+      ? 'Indoor Gym'
+      : 'Outdoor Crag';
+    if (cVenueName.trim()) saveLastVenue(cIndoor, cVenueName.trim());
+
     const watchScore = resolveWatchScore(cDate, cManualSleepScore);
     const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
     const entry: OfflineClimbingEntry = {
@@ -499,9 +632,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       rope_mode: cRopeMode,
       wall_angle: cWallAngle,
       session_ending: cSessionEnding,
-      location_style: cLocation.trim() || cRopeMode,
+      location_style: venueLabel,
+      venue_name: cVenueName.trim(),
+      indoor: cIndoor,
       duration_min: cDuration,
-      sets_count: setsToSave,
+      sets_count: cleanSets.length,
       rest_min: activeMethodMeta.showSetsRest ? cRestMin : null,
       rpe: cRpe,
       peak_pump: cPump,
@@ -514,8 +649,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       adherence_status: cChangedMode ? 'changed' : cAdherence,
       deviation_reason: cChangedMode ? cDeviationReason : '',
       arc_minutes: arcTotal,
-      green_circuit_max_hold: cGreenHold ? Number(cGreenHold) : null,
-      grades_summary: cGrades.trim(),
+      green_circuit_max_hold: derivedMaxHold,
+      grades_summary: derivedGrades,
+      set_logs: cleanSets,
       notes: cNotes.trim(),
       synced: false,
       created_at: prevEntry?.created_at || new Date().toISOString(),
@@ -525,7 +661,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     setEntries(updated);
     setEditingId(null);
     setCNotes('');
-    setCGreenHold('');
+    resetSetLogsForDrill(cDrill, cSetsCount);
 
     if (!isStandalonePwa) {
       try {
@@ -538,7 +674,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         // fallback offline
       }
     }
-    showToast(wasEditing ? 'Updated workout on phone! Tap Sync when ready.' : 'Saved offline on phone! Tap Sync when ready.');
+    showToast(wasEditing ? 'Updated workout on phone! Tap Sync to save to iCloud.' : 'Saved offline on phone! Tap Sync to save to iCloud.');
   };
 
   const handleShareToMac = async () => {
@@ -577,20 +713,42 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     }
   };
 
+  const applyImportedBundleObject = (parsed: unknown): string | null => {
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as Record<string, unknown>;
+    const msgs: string[] = [];
+
+    const weeks = Array.isArray(parsed) ? (parsed as ProgramWeek[]) : (obj.weeks as ProgramWeek[] | undefined);
+    if (Array.isArray(weeks) && weeks.length > 0 && weeks[0]?.week_code) {
+      setProgramWeeks(weeks);
+      saveOfflineProgram(weeks, 'mac_sync');
+      setCustomPlanActive(true);
+      msgs.push(`${weeks.length} program weeks`);
+    }
+
+    const healthDays = parseIncomingHealthPayload(parsed);
+    if (healthDays.length > 0) {
+      const updatedMap = saveOfflineHealthDays(healthDays);
+      setHealthByDate(updatedMap);
+      msgs.push(`${healthDays.length} Watch health day(s)`);
+    }
+
+    return msgs.length > 0 ? `Synced ${msgs.join(' + ')} onto this phone!` : null;
+  };
+
   const handleImportProgramFile = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     try {
       const txt = await files[0].text();
       const parsed = JSON.parse(txt);
-      const weeks = Array.isArray(parsed) ? parsed : parsed.weeks;
-      if (Array.isArray(weeks) && weeks.length > 0) {
-        setProgramWeeks(weeks);
-        saveOfflineProgram(weeks, 'mac_sync');
-        setCustomPlanActive(true);
-        showToast(`Loaded ${weeks.length} custom program weeks onto this phone!`);
+      const summary = applyImportedBundleObject(parsed);
+      if (summary) {
+        showToast(summary);
+      } else {
+        showToast('Unrecognized JSON file (expected program bundle or Watch health JSON).');
       }
     } catch {
-      showToast('Invalid program JSON file.');
+      showToast('Invalid JSON file.');
     }
   };
 
@@ -598,21 +756,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     try {
       const txt = await navigator.clipboard.readText();
       if (!txt || (!txt.trim().startsWith('{') && !txt.trim().startsWith('['))) {
-        showToast('Clipboard has no plan JSON. Copy Plan from Mac first.');
+        showToast('Clipboard has no JSON. Copy Plan or Health JSON first.');
         return;
       }
       const parsed = JSON.parse(txt);
-      const weeks = Array.isArray(parsed) ? parsed : parsed.weeks;
-      if (Array.isArray(weeks) && weeks.length > 0 && weeks[0]?.week_code) {
-        setProgramWeeks(weeks);
-        saveOfflineProgram(weeks, 'mac_sync');
-        setCustomPlanActive(true);
-        showToast(`Pasted ${weeks.length} program weeks from Mac!`);
+      const summary = applyImportedBundleObject(parsed);
+      if (summary) {
+        showToast(summary);
       } else {
-        showToast('Clipboard JSON is not a valid program plan.');
+        showToast('Clipboard JSON is not a valid program plan or Watch health payload.');
       }
     } catch {
-      showToast('Could not read clipboard — use Plan file import instead.');
+      showToast('Could not read clipboard — use File import instead.');
     }
   };
 
@@ -648,10 +803,22 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           Sleep & Feeling Rested
         </span>
         {activeWatchDay?.sleep_score ? (
-          <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
-            Watch Sleep Score: {activeWatchDay.sleep_score}/100 (
-            {((activeWatchDay.sleep_total_min || 0) / 60).toFixed(1)}h)
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
+              Watch Sleep: {activeWatchDay.sleep_score}/100
+              {activeWatchDay.sleep_total_min ? ` (${(activeWatchDay.sleep_total_min / 60).toFixed(1)}h)` : ''}
+            </span>
+            {activeWatchDay.hrv_effective_ms ? (
+              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                HRV {Math.round(activeWatchDay.hrv_effective_ms)}ms
+              </span>
+            ) : null}
+            {activeWatchDay.rhr_bpm ? (
+              <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-300">
+                RHR {Math.round(activeWatchDay.rhr_bpm)}
+              </span>
+            ) : null}
+          </div>
         ) : (
           <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
             <span>Sleep Score:</span>
@@ -660,7 +827,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               inputMode="numeric"
               min={0}
               max={100}
-              placeholder="—"
+              placeholder={latestHealthDay?.sleep_score ? String(latestHealthDay.sleep_score) : '—'}
               value={manualScore}
               onChange={(e) => setManualScore(e.target.value)}
               className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-white"
@@ -668,6 +835,13 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </label>
         )}
       </div>
+      {!activeWatchDay && (
+        <div className="text-[11px] text-slate-500">
+          {latestHealthDay
+            ? `Latest synced Watch data is from ${latestHealthDay.date} (Sleep ${latestHealthDay.sleep_score ?? '—'}/100). Run Morning Shortcut or import bundle for today.`
+            : 'Sync Watch health via Morning Shortcut or iCloud bundle to auto-fill Sleep Score, HRV & RHR.'}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-2">
         <button
           onClick={() => setSleepOk(true)}
@@ -727,23 +901,33 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px]">
-          <span className="text-slate-400">
-            Program:{' '}
-            <strong className={customPlanActive ? 'text-cyan-300' : 'text-emerald-300'}>
-              {customPlanActive ? 'Custom Mac Plan' : 'Default 3-Pillar Plan'}
-            </strong>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2 text-[11px]">
+          <div className="flex items-center gap-2">
+            <span className="text-slate-400">
+              <strong className={customPlanActive ? 'text-cyan-300' : 'text-emerald-300'}>
+                {customPlanActive ? 'Mac Plan' : '3-Pillar Plan'}
+              </strong>
+              {latestHealthDay ? (
+                <span className="ml-1.5 text-sky-300">· Watch {latestHealthDay.date.slice(5)}</span>
+              ) : null}
+            </span>
+            <button
+              onClick={() => setShowSyncGuide((v) => !v)}
+              className="rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300"
+            >
+              {showSyncGuide ? 'Hide Guide' : 'Auto-Sync Guide'}
+            </button>
+          </div>
           <div className="flex items-center gap-1.5">
             <button
               onClick={handlePastePlanFromClipboard}
               className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-cyan-300 active:scale-95"
             >
               <ClipboardPaste className="h-3 w-3" />
-              Paste Plan
+              Paste
             </button>
             <label
-              title="Import updated program-plan.json from iCloud Drive"
+              title="Import iphone-sync-bundle.json, program-plan.json, or Watch health JSON from iCloud Drive"
               className="flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 active:scale-95"
             >
               <FolderDown className="h-3 w-3 text-emerald-400" />
@@ -757,6 +941,21 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </label>
           </div>
         </div>
+
+        {showSyncGuide && (
+          <div className="rounded-xl border border-cyan-500/30 bg-slate-950/80 p-2.5 text-[11px] leading-relaxed text-slate-300 space-y-1.5">
+            <div className="font-semibold text-cyan-300">How Automatic Sync Works</div>
+            <div>
+              <strong className="text-white">1. Logs → Mac:</strong> Tap <strong>Sync</strong> above → <strong>Save to Files</strong> → pick{' '}
+              <code className="text-emerald-300">iCloud Drive / training_tracker / inbox</code>. Your Mac watches that folder every 10s automatically.
+            </div>
+            <div>
+              <strong className="text-white">2. Watch → Phone & Mac:</strong> Tap <strong>File</strong> above and pick{' '}
+              <code className="text-sky-300">iCloud Drive / training_tracker / iphone-sync-bundle.json</code> (auto-updated by Mac) or a{' '}
+              <code className="text-sky-300">health-*.json</code> Shortcut drop.
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Program Suggestion Banner (always populated) */}
@@ -1049,92 +1248,259 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
           </div>
 
-          {/* Dynamic Dose Inputs (Plain English: Sets & Minutes per set) */}
-          <div className="grid grid-cols-3 gap-2 text-xs">
-            {activeMethodMeta.showArcSets && (
-              <>
-                <div>
-                  <label className="text-[11px] text-slate-400">Sets</label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    value={cArcSets}
-                    onChange={(e) => setCArcSets(Math.max(1, Number(e.target.value)))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400">Minutes per set</label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    value={cArcMinPerSet}
-                    onChange={(e) => setCArcMinPerSet(Math.max(1, Number(e.target.value)))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-                  />
-                </div>
-              </>
-            )}
-
-            {activeMethodMeta.showSetsRest && (
-              <>
-                <div>
-                  <label className="text-[11px] text-slate-400">Sets / Tries</label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    value={cSetsCount}
-                    onChange={(e) => setCSetsCount(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-slate-400">Rest (min)</label>
-                  <input
-                    type="number"
-                    inputMode="decimal"
-                    value={cRestMin}
-                    onChange={(e) => setCRestMin(Number(e.target.value))}
-                    className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-                  />
-                </div>
-              </>
-            )}
-
-            {activeMethodMeta.showCircuitHold && (
-              <div>
-                <label className="text-[11px] text-slate-400">Max Hold #</label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  placeholder="42"
-                  value={cGreenHold}
-                  onChange={(e) => setCGreenHold(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-                />
+          {/* Venue + Structured Per-Set Builder (replaces old mixed Grades + bottom comment box) */}
+          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex rounded-xl border border-slate-800 bg-slate-900 p-0.5 text-xs">
+                <button
+                  onClick={() => {
+                    setCIndoor(true);
+                    setCVenueName(loadLastVenues().indoor);
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-semibold transition ${
+                    cIndoor ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
+                  }`}
+                >
+                  Indoor Gym
+                </button>
+                <button
+                  onClick={() => {
+                    setCIndoor(false);
+                    setCVenueName(loadLastVenues().outdoor);
+                  }}
+                  className={`rounded-lg px-2.5 py-1.5 font-semibold transition ${
+                    !cIndoor ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'
+                  }`}
+                >
+                  Outdoor Crag
+                </button>
               </div>
-            )}
-
-            <div>
-              <label className="text-[11px] text-slate-400">Total time (min)</label>
               <input
-                type="number"
-                inputMode="numeric"
-                value={cDuration}
-                onChange={(e) => setCDuration(Number(e.target.value))}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
+                type="text"
+                value={cVenueName}
+                onChange={(e) => setCVenueName(e.target.value)}
+                placeholder={cIndoor ? 'Gym name (optional)' : 'Crag / sector (optional)'}
+                className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder:text-slate-500"
               />
             </div>
 
-            <div className="col-span-2">
-              <label className="text-[11px] text-slate-400">Grades & Gym / Crag</label>
-              <input
-                type="text"
-                placeholder="e.g. 6b+, 5.11b · Local Crag"
-                value={cGrades}
-                onChange={(e) => setCGrades(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-white"
-              />
+            <div className="grid grid-cols-3 gap-2 text-xs">
+              <div>
+                <label className="text-[11px] text-slate-400">{activeSetConfig.itemLabel}s</label>
+                <div className="mt-1 flex items-center justify-between rounded-lg border border-slate-700 bg-slate-950 px-1 py-1">
+                  <button
+                    onClick={() => handleSetCountChange(cSetsCount - 1)}
+                    className="flex h-7 w-7 items-center justify-center rounded-md bg-slate-800 font-bold text-white"
+                  >
+                    -
+                  </button>
+                  <span className="font-mono font-bold text-white">{cSetsCount}</span>
+                  <button
+                    onClick={() => handleSetCountChange(cSetsCount + 1)}
+                    className="flex h-7 w-7 items-center justify-center rounded-md bg-slate-800 font-bold text-white"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-[11px] text-slate-400">Rest (min)</label>
+                <input
+                  type="number"
+                  inputMode="decimal"
+                  value={cRestMin}
+                  onChange={(e) => setCRestMin(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-center font-mono text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-[11px] text-slate-400">Total (min)</label>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={cDuration}
+                  onChange={(e) => setCDuration(Number(e.target.value))}
+                  className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-center font-mono text-white"
+                />
+              </div>
+            </div>
+
+            {/* Rest Timer Strip inside Climbing Tab */}
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 text-xs">
+              <span className="flex items-center gap-1.5 text-slate-300">
+                <Clock className="h-3.5 w-3.5 text-cyan-300" />
+                Set Rest Timer: <strong className="font-mono text-cyan-300">{fmtTimer(timerSec)}</strong>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => {
+                    const sec = Math.max(30, Math.round((cRestMin || 5) * 60));
+                    timerEndAtRef.current = Date.now() + sec * 1000;
+                    setTimerSec(sec);
+                    setTimerRunning(true);
+                  }}
+                  className="rounded-lg bg-cyan-600 px-2.5 py-1 text-[11px] font-semibold text-white"
+                >
+                  Start {cRestMin}m
+                </button>
+                {timerRunning && (
+                  <button
+                    onClick={() => setTimerRunning(false)}
+                    className="rounded-lg bg-slate-800 px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    Stop
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Per-Set Structured Header & Same-Grade Shortcut */}
+            <div className="flex items-center justify-between pt-1 text-xs">
+              <span className="font-semibold text-slate-200">
+                4. {activeMethodMeta.label} — Log Each {activeSetConfig.itemLabel}
+              </span>
+              {cSetLogs.length > 1 && (
+                <button
+                  onClick={applyFirstGradeToAll}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-cyan-300"
+                >
+                  Same grade for all
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              {cSetLogs.map((s, idx) => (
+                <div
+                  key={s.set_num}
+                  className="space-y-2 rounded-xl border border-slate-800 bg-[#0b1220] p-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-lg bg-slate-800 px-2 py-1 font-mono text-[11px] font-bold text-emerald-300">
+                      {activeSetConfig.itemLabel} {s.set_num}
+                    </span>
+
+                    <input
+                      type="text"
+                      value={s.grade}
+                      onChange={(e) => updateSingleSet(idx, { grade: e.target.value })}
+                      placeholder={activeSetConfig.gradePlaceholder}
+                      aria-label={`${activeSetConfig.itemLabel} ${s.set_num} ${activeSetConfig.gradeLabel}`}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white placeholder:text-slate-500"
+                    />
+
+                    {activeSetConfig.secondaryGradeLabel && (
+                      <input
+                        type="text"
+                        value={s.secondary_grade || ''}
+                        onChange={(e) => updateSingleSet(idx, { secondary_grade: e.target.value })}
+                        placeholder={activeSetConfig.secondaryGradePlaceholder}
+                        className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-white placeholder:text-slate-500"
+                      />
+                    )}
+
+                    {activeSetConfig.hasDurationMin && (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={s.duration_min ?? ''}
+                          onChange={(e) =>
+                            updateSingleSet(idx, {
+                              duration_min: e.target.value ? Number(e.target.value) : null,
+                            })
+                          }
+                          placeholder="22"
+                          className="w-14 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-center font-mono text-white"
+                        />
+                        <span className="text-[11px] text-slate-400">min</span>
+                      </div>
+                    )}
+
+                    {activeSetConfig.hasMaxHold && (
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] text-slate-400">#</span>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={s.max_hold ?? ''}
+                          onChange={(e) =>
+                            updateSingleSet(idx, {
+                              max_hold: e.target.value ? Number(e.target.value) : null,
+                            })
+                          }
+                          placeholder="42"
+                          className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-center font-mono text-white"
+                        />
+                      </div>
+                    )}
+
+                    {activeSetConfig.hasMoves && (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={s.moves ?? ''}
+                          onChange={(e) =>
+                            updateSingleSet(idx, {
+                              moves: e.target.value ? Number(e.target.value) : null,
+                            })
+                          }
+                          placeholder="100"
+                          className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-center font-mono text-white"
+                        />
+                        <span className="text-[11px] text-slate-400">moves</span>
+                      </div>
+                    )}
+
+                    {activeSetConfig.hasTries && (
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={s.tries ?? ''}
+                          onChange={(e) =>
+                            updateSingleSet(idx, {
+                              tries: e.target.value ? Number(e.target.value) : null,
+                            })
+                          }
+                          placeholder="2"
+                          className="w-12 rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1.5 text-center font-mono text-white"
+                        />
+                        <span className="text-[11px] text-slate-400">tries</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-set outcome pills */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeSetConfig.outcomes.map((out) => (
+                      <button
+                        key={out}
+                        onClick={() => updateSingleSet(idx, { outcome: out })}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                          s.outcome === out
+                            ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                            : 'border-slate-800 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        {out}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Per-set comment (replaces bottom catch-all comment box) */}
+                  <input
+                    type="text"
+                    value={s.comment}
+                    onChange={(e) => updateSingleSet(idx, { comment: e.target.value })}
+                    placeholder={activeSetConfig.commentPlaceholder}
+                    className="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500"
+                  />
+                </div>
+              ))}
             </div>
           </div>
 
@@ -1261,14 +1627,6 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               </div>
             </div>
           </div>
-
-          <textarea
-            rows={3}
-            value={cNotes}
-            onChange={(e) => setCNotes(e.target.value)}
-            placeholder="Routes, rests, what worked or felt hard..."
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 text-sm text-white placeholder:text-slate-500"
-          />
 
           <button
             onClick={handleSaveClimbing}
@@ -1628,8 +1986,33 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 <div className="mt-1.5 text-slate-300">
                   {e.type === 'finger'
                     ? `${e.protocol_type} · ${e.edge_mm}mm ${e.grip_type} · ${e.sets}×${e.reps} @ ${e.weight_kg}kg`
-                    : `${findMethodMeta(e.drill_type)?.label || e.drill_type} (${e.rope_mode}) · RPE ${e.rpe} · Pump ${e.peak_pump}`}
+                    : `${findMethodMeta(e.drill_type)?.label || e.drill_type} (${e.rope_mode})${
+                        e.location_style && e.location_style !== e.rope_mode ? ` · ${e.location_style}` : ''
+                      } · RPE ${e.rpe} · Pump ${e.peak_pump}`}
                 </div>
+                {e.type === 'climbing' && e.set_logs && e.set_logs.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    {e.set_logs.map((s) => (
+                      <div
+                        key={s.set_num}
+                        className="rounded-lg border border-slate-800/80 bg-slate-950/60 px-2 py-1 text-[11px] text-slate-300"
+                      >
+                        <span className="font-mono font-semibold text-emerald-300">S{s.set_num}</span>{' '}
+                        {s.grade ? <strong className="text-white">{s.grade}</strong> : null}
+                        {s.secondary_grade ? <span className="text-slate-400"> / {s.secondary_grade}</span> : null}
+                        {s.duration_min ? <span className="text-cyan-300"> · {s.duration_min}m</span> : null}
+                        {s.max_hold ? <span className="text-emerald-300"> · Hold #{s.max_hold}</span> : null}
+                        {s.tries ? <span className="text-slate-400"> · {s.tries} tries</span> : null}
+                        {s.outcome ? (
+                          <span className="ml-1.5 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-200">
+                            {s.outcome}
+                          </span>
+                        ) : null}
+                        {s.comment ? <span className="ml-1.5 text-slate-400">— {s.comment}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {e.notes && <p className="mt-1 text-slate-400">{e.notes}</p>}
               </div>
             ))

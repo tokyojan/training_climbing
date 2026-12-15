@@ -300,9 +300,17 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
             if c.get("sets_count") is not None and c.get("rest_min") is not None
             else (f" Sets={c['sets_count']}" if c.get("sets_count") is not None else "")
         )
+        set_bits = ""
+        if c.get("set_logs"):
+            formatted_sets = [
+                f"S{s.get('set_num')}:{s.get('grade') or '-'}{('(' + s.get('outcome') + ')') if s.get('outcome') else ''}"
+                + (f"[Hold#{s['max_hold']}]" if s.get("max_hold") is not None else "")
+                for s in c["set_logs"][:6]
+            ]
+            set_bits = f" SetDetail=[{'; '.join(formatted_sets)}]"
         lines.append(
             f"- {c['date']} ({c['week_code']} {c['weekday']}){dl}: {c.get('session_type')} / {c.get('drill_type')} ({c.get('rope_mode')}) | "
-            f"FeelStrong={c.get('feeling_strong')}/5{slp_ok}{slp_s} RPE={c['rpe']} Pump={c['peak_pump']}{angle}{dose_sr}{ending} Grades=[{c['grades_summary']}]{gc}{watch_info}\n"
+            f"FeelStrong={c.get('feeling_strong')}/5{slp_ok}{slp_s} RPE={c['rpe']} Pump={c['peak_pump']}{angle}{dose_sr}{ending} Grades=[{c['grades_summary']}]{set_bits}{gc}{watch_info}\n"
             f"  Summary: {c['raw_notes'][:note_max]}"
         )
 
