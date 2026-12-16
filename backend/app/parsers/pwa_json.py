@@ -267,7 +267,7 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
             set_logs = _normalize_set_logs(item.get("set_logs") or item.get("sets_json"))
             sets_count = _opt_int(item.get("sets_count")) or (len(set_logs) if set_logs else None)
             arc_minutes = _opt_float(item.get("arc_minutes"))
-            if arc_minutes is None:
+            if arc_minutes is None and str(drill_id or "") in ("arc", "endurance_circles", "continuous_endurance"):
                 set_durs = [s["duration_min"] for s in set_logs if s.get("duration_min") is not None]
                 if set_durs:
                     arc_minutes = round(sum(set_durs), 1)

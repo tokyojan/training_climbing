@@ -53,6 +53,7 @@ import {
   loadOfflineHealth,
   markAllSynced,
   parseIncomingHealthPayload,
+  parseJsonLenient,
   PUMP_SCALE_REF,
   saveLastVenue,
   saveOfflineHealthDays,
@@ -122,10 +123,12 @@ function resizeSetLogs(
       return {
         ...existing,
         set_num: i + 1,
+        secondary_grade: cfg.secondaryGradeLabel ? existing.secondary_grade || '' : undefined,
         outcome: existing.outcome && cfg.outcomes.includes(existing.outcome) ? existing.outcome : cfg.outcomes[0] || existing.outcome || '',
-        duration_min: cfg.hasDurationMin ? existing.duration_min ?? cfg.defaultDurationMin ?? 20 : existing.duration_min,
-        moves: cfg.hasMoves ? existing.moves ?? cfg.defaultMoves ?? 100 : existing.moves,
-        tries: cfg.hasTries ? existing.tries ?? 2 : existing.tries,
+        duration_min: cfg.hasDurationMin ? existing.duration_min ?? cfg.defaultDurationMin ?? 20 : undefined,
+        max_hold: cfg.hasMaxHold ? existing.max_hold ?? null : undefined,
+        moves: cfg.hasMoves ? existing.moves ?? cfg.defaultMoves ?? 100 : undefined,
+        tries: cfg.hasTries ? existing.tries ?? 2 : undefined,
       };
     }
     const seed = prev[prev.length - 1];
@@ -740,7 +743,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     if (!files || files.length === 0) return;
     try {
       const txt = await files[0].text();
-      const parsed = JSON.parse(txt);
+      const parsed = parseJsonLenient(txt);
       const summary = applyImportedBundleObject(parsed);
       if (summary) {
         showToast(summary);
@@ -759,7 +762,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         showToast('Clipboard has no JSON. Copy Plan or Health JSON first.');
         return;
       }
-      const parsed = JSON.parse(txt);
+      const parsed = parseJsonLenient(txt);
       const summary = applyImportedBundleObject(parsed);
       if (summary) {
         showToast(summary);
@@ -934,7 +937,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               File
               <input
                 type="file"
-                accept=".json"
+                accept=".json,.txt,application/json,text/plain"
                 className="hidden"
                 onChange={(e) => handleImportProgramFile(e.target.files)}
               />

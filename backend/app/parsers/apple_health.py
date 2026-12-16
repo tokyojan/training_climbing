@@ -351,9 +351,17 @@ def _normalize_workout_row(w: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _loads_json_lenient(raw_txt: str) -> Any:
+    """Parse JSON while unwrapping accidental double curly braces {{ ... }} from iOS Shortcuts."""
+    txt = raw_txt.strip()
+    if txt.startswith("{{") and txt.endswith("}}"):
+        txt = txt[1:-1].strip()
+    return json.loads(txt)
+
+
 def parse_incremental_health_json(path: Path | str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Parse incremental health JSON from iOS Shortcut, bundle, or Health Auto Export."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = _loads_json_lenient(Path(path).read_text(encoding="utf-8"))
     return parse_incremental_health_payload(data)
 
 

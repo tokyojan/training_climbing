@@ -252,8 +252,13 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
             "body_mass_kg": "68,2",
         }
         (shortcut_inbox / "health-2026-12-16.json").write_text(json.dumps(shortcut_payload), encoding="utf-8")
+        # Also verify .txt extension + accidental {{ ... }} double braces from iOS Shortcuts
+        txt_double_brace = '{{"schema": "climblog-health-v1", "date": "2026-12-17", "sleep_total_min": 440, "hrv_ms": 63, "rhr_bpm": 47}}'
+        (shortcut_inbox / "health-2026-12-17.txt").write_text(txt_double_brace, encoding="utf-8")
         sync_health_res = sync_all_sources(conn, project_root=PROJECT_ROOT, inbox_dir=shortcut_inbox)
-        assert sync_health_res["health_days_upserted"] == 1
+        assert sync_health_res["health_days_upserted"] == 2
+        h_row_17 = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-17'").fetchone()
+        assert h_row_17 is not None and h_row_17["sleep_total_min"] == 440.0 and h_row_17["hrv_ms"] == 63.0
         h_row = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-16'").fetchone()
         assert h_row is not None
         assert h_row["sleep_total_min"] == 450.0
@@ -377,7 +382,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v5" in docs_sw
+    assert "climblog-pwa-v6" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html

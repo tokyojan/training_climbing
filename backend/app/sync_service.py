@@ -147,6 +147,18 @@ def _is_program_bundle_only(parsed_json: Any) -> bool:
     return False
 
 
+def _try_parse_json_lenient(raw_txt: str) -> Any | None:
+    txt = raw_txt.strip()
+    if txt.startswith("{{") and txt.endswith("}}"):
+        txt = txt[1:-1].strip()
+    if not txt or txt[0] not in ("{", "["):
+        return None
+    try:
+        return json.loads(txt)
+    except json.JSONDecodeError:
+        return None
+
+
 def _is_health_json(parsed_json: Any) -> bool:
     if not isinstance(parsed_json, dict):
         return False
@@ -303,17 +315,11 @@ def sync_all_sources(
 
         try:
             summary = ""
-            if suffix in (".textclipping", ".txt", ".md"):
-                txt = extract_text_from_file(p)
-                c = _ingest_text_note(conn, txt, p.name, climbing_finger_days)
-                totals["climbing_upserted"] += c["climbing"]
-                totals["finger_upserted"] += c["finger"]
-                totals["schedule_upserted"] += c["schedule"]
-                summary = f"climbing={c['climbing']}, finger={c['finger']}, schedule={c['schedule']}"
-
-            elif suffix == ".json":
-                raw_txt = p.read_text(encoding="utf-8")
-                parsed_json = json.loads(raw_txt)
+            if suffix == ".json" or (suffix == ".txt" and p.read_text(encoding="utf-8", errors="ignore").lstrip().startswith(("{", "["))):
+                raw_txt = p.read_text(encoding="utf-8", errors="ignore")
+                parsed_json = _try_parse_json_lenient(raw_txt)
+                if parsed_json is None:
+                    raise ValueError(f"Invalid JSON syntax in {p.name}")
                 if _is_program_bundle_only(parsed_json):
                     summary = "skipped shared phone bundle"
                 elif _is_workout_pwa_json(parsed_json):
@@ -336,6 +342,17 @@ def sync_all_sources(
                     summary = f"health_days={dc}, workouts={wc}"
                 else:
                     summary = "ignored unrecognized json"
+
+            elif suffix in (".textclipping", ".txt", ".md"):
+                txt = extract_text_from_file(p)
+                if txt.strip().startswith("Save to iCloud Drive"):
+                    summary = "skipped share sheet helper text"
+                else:
+                    c = _ingest_text_note(conn, txt, p.name, climbing_finger_days)
+                    totals["climbing_upserted"] += c["climbing"]
+                    totals["finger_upserted"] += c["finger"]
+                    totals["schedule_upserted"] += c["schedule"]
+                    summary = f"climbing={c['climbing']}, finger={c['finger']}, schedule={c['schedule']}"
 
             elif suffix == ".zip":
                 d_rows, w_rows = ingest_health_zip(p)

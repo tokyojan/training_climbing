@@ -226,8 +226,6 @@ export async function exportAndShareEntries(
   if (typeof navigator !== 'undefined' && navigator.share && navigator.canShare?.({ files: [file] })) {
     try {
       await navigator.share({
-        title: 'Climbing & Finger Training Log',
-        text: 'Save to iCloud Drive → training_tracker/inbox',
         files: [file],
       });
       return 'shared';
@@ -469,24 +467,33 @@ export async function initPersistentHealth(): Promise<Record<string, DailyHealth
   return null;
 }
 
+export function parseJsonLenient(raw: string): unknown {
+  let txt = raw.trim();
+  if (txt.startsWith('{{') && txt.endsWith('}}')) {
+    txt = txt.slice(1, -1).trim();
+  }
+  return JSON.parse(txt);
+}
+
 export function consumeUrlHealthHash(): DailyHealthRow[] {
   if (typeof window === 'undefined') return [];
   const h = window.location.hash || '';
   if (!h.startsWith('#health=')) return [];
   try {
-    const rawParam = h.slice(8);
+    const rawParam = h.slice(8).trim();
     let jsonStr = '';
     if (rawParam.startsWith('%7B') || rawParam.startsWith('{') || rawParam.startsWith('[')) {
       jsonStr = decodeURIComponent(rawParam);
     } else {
-      const b64 = rawParam.replace(/-/g, '+').replace(/_/g, '/');
+      const cleanParam = decodeURIComponent(rawParam).replace(/\s+/g, '');
+      const b64 = cleanParam.replace(/-/g, '+').replace(/_/g, '/');
       const pad = b64.length % 4 ? '='.repeat(4 - (b64.length % 4)) : '';
       const bin = atob(b64 + pad);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       jsonStr = new TextDecoder().decode(bytes);
     }
-    const parsed = JSON.parse(jsonStr);
+    const parsed = parseJsonLenient(jsonStr);
     const days = parseIncomingHealthPayload(parsed);
     if (days.length > 0) {
       saveOfflineHealthDays(days);
