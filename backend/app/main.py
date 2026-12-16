@@ -33,6 +33,7 @@ from app.ai_coach import (
 from app.analytics import (
     compute_climbing_with_watch,
     compute_health_readiness_series,
+    compute_watch_sync_reminder,
     enrich_finger_sessions,
     get_dashboard_payload,
     get_program_payload,
@@ -62,6 +63,7 @@ from app.parsers.apple_health import parse_incremental_health_payload
 from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
 from app.sync_service import (
     DEFAULT_ICLOUD_BUNDLE_DISPLAY,
+    _retroactively_backfill_watch_on_sessions,
     build_iphone_bundle_payload,
     ensure_shared_icloud_inbox,
     sanitize_display_path,
@@ -278,6 +280,7 @@ def api_create_finger(payload: FingerSessionCreate) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         upsert_finger_sessions(conn, f_rows)
         mark_matching_program_sessions(conn, [entry])
+        _retroactively_backfill_watch_on_sessions(conn)
         write_shared_iphone_bundle(conn)
     return {"saved": len(f_rows), "external_id": f_rows[0]["external_id"]}
 
@@ -312,6 +315,7 @@ def api_create_climbing(payload: ClimbingSessionCreate) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         upsert_climbing_sessions(conn, c_rows)
         mark_matching_program_sessions(conn, [entry])
+        _retroactively_backfill_watch_on_sessions(conn)
         write_shared_iphone_bundle(conn)
     return {"saved": len(c_rows), "external_id": c_rows[0]["external_id"]}
 
@@ -438,6 +442,7 @@ async def api_coach_status() -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         status = await get_agy_status(conn)
         status["modes"] = list(COACH_MODES.values())
+        status["watch_reminder"] = compute_watch_sync_reminder(conn)
         return status
 
 
@@ -524,6 +529,7 @@ def api_health_ingest(payload: dict[str, Any]) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         dc = upsert_daily_health(conn, d_rows)
         wc = upsert_watch_workouts(conn, w_rows)
+        _retroactively_backfill_watch_on_sessions(conn)
         set_setting(conn, "last_ingested_at", utc_now_iso())
         write_shared_iphone_bundle(conn)
     return {"health_days_upserted": dc, "workouts_upserted": wc}

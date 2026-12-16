@@ -320,15 +320,26 @@ export const FingerView: React.FC<FingerViewProps> = ({ sessions }) => {
                   </td>
                   <td className="whitespace-nowrap px-4 py-3">{feelingBadge(s.feeling_strong)}</td>
                   <td className="whitespace-nowrap px-4 py-3 text-xs">
-                    {s.sleep_ok === 1 ? (
-                      <span className="text-sky-300">OK</span>
-                    ) : s.sleep_ok === 0 ? (
-                      <span className="text-orange-300">NOK</span>
-                    ) : s.watch_sleep_score ? (
-                      <span className="text-slate-400">{s.watch_sleep_score}/100</span>
-                    ) : (
-                      <span className="text-slate-600">—</span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {s.sleep_ok === 1 ? (
+                        <span className="text-sky-300">OK</span>
+                      ) : s.sleep_ok === 0 ? (
+                        <span className="text-orange-300">NOK</span>
+                      ) : null}
+                      {s.watch_sleep_score ? (
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-sky-300">
+                          Watch {s.watch_sleep_score}/100
+                        </span>
+                      ) : null}
+                      {s.watch_hrv_ms ? (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-300">
+                          HRV {Math.round(s.watch_hrv_ms)}ms
+                        </span>
+                      ) : null}
+                      {s.sleep_ok === null && !s.watch_sleep_score && !s.watch_hrv_ms && (
+                        <span className="text-slate-600">—</span>
+                      )}
+                    </div>
                   </td>
                   <td className="max-w-md px-4 py-3 text-slate-400">
                     <div className="line-clamp-2">{s.raw_notes}</div>

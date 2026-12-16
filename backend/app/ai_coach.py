@@ -255,14 +255,18 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
             )
         for ac in pw.get("actual_climbing", []):
             slp = f" SleepOK={'OK' if ac.get('sleep_ok') == 1 else ('NOK' if ac.get('sleep_ok') == 0 else '?')}"
+            ws = f" WatchSleep={ac['watch_sleep_score']}/100" if ac.get("watch_sleep_score") else ""
+            whrv = f" HRV={ac['watch_hrv_ms']}ms" if ac.get("watch_hrv_ms") else ""
             note_limit = 160 if compact else 280
             lines.append(
                 f"  * Logged Climb ({ac['date']} {ac['weekday']}): {ac.get('session_type')}/{ac.get('drill_type')} ({ac.get('rope_mode')}) | "
-                f"FeelStrong={ac.get('feeling_strong')}/5{slp} RPE={ac['rpe']} Pump={ac['peak_pump']} | Notes: {ac['raw_notes'][:note_limit]}"
+                f"FeelStrong={ac.get('feeling_strong')}/5{slp}{ws}{whrv} RPE={ac['rpe']} Pump={ac['peak_pump']} | Notes: {ac['raw_notes'][:note_limit]}"
             )
         for af in pw.get("actual_finger", []):
+            ws = f" WatchSleep={af['watch_sleep_score']}/100" if af.get("watch_sleep_score") else ""
+            whrv = f" HRV={af['watch_hrv_ms']}ms" if af.get("watch_hrv_ms") else ""
             lines.append(
-                f"  * Logged Finger ({af['date']}): {af['protocol_type']} {af['edge_mm']}mm @ {af['weight_kg']}kg ({af['pct_bw']}% BW) | FeelStrong={af.get('feeling_strong')}/5"
+                f"  * Logged Finger ({af['date']}): {af['protocol_type']} {af['edge_mm']}mm @ {af['weight_kg']}kg ({af['pct_bw']}% BW) | FeelStrong={af.get('feeling_strong')}/5{ws}{whrv}"
             )
 
     finger_slice = finger[-10:] if compact else finger[-20:]
@@ -274,10 +278,13 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
             else "no load"
         )
         dl = " [DE-LOAD]" if f.get("is_deload") else ""
+        f_slp = f" Sleep={'OK' if f.get('sleep_ok') == 1 else ('NOK' if f.get('sleep_ok') == 0 else '?')}" if f.get("sleep_ok") is not None else ""
+        f_ws = f" WatchSleep={f['watch_sleep_score']}/100" if f.get("watch_sleep_score") else ""
+        f_hrv = f" HRV={f['watch_hrv_ms']}ms" if f.get("watch_hrv_ms") else ""
         lines.append(
             f"- {f['week_code']} ({f['date']}){dl}: {f['protocol_type']} {f['edge_mm'] or '?'}mm {f['grip_type'] or ''} | "
             f"{f['sets'] or '-'}x{f['reps'] or '-'} @ {load_str} | hold={f['hold_sec']}s rest={f['rest_sec']}s | "
-            f"RIR L:{f['rir_left']} R:{f['rir_right']} | FeelingStrong={f.get('feeling_strong')}/5"
+            f"RIR L:{f['rir_left']} R:{f['rir_right']} | FeelingStrong={f.get('feeling_strong')}/5{f_slp}{f_ws}{f_hrv}"
         )
 
     climb_slice = climbing["sessions"][-8:] if compact else climbing["sessions"][-15:]
@@ -292,6 +299,8 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         gc = f" | CircuitBenchmarkMaxHold=#{c['green_circuit_max_hold']}" if c["green_circuit_max_hold"] else ""
         dl = " [DE-LOAD]" if c.get("is_deload") else ""
         slp_s = f" WatchSleep={c.get('watch_sleep_score')}/100" if c.get("watch_sleep_score") else ""
+        whrv = f" HRV={c['watch_hrv_ms']}ms" if c.get("watch_hrv_ms") else ""
+        wrhr = f" RHR={c['watch_rhr_bpm']}" if c.get("watch_rhr_bpm") else ""
         slp_ok = f" Sleep={'OK' if c.get('sleep_ok') == 1 else ('NOK' if c.get('sleep_ok') == 0 else '?')}" if c.get("sleep_ok") is not None else ""
         angle = f" Angle={c['wall_angle']}" if c.get("wall_angle") else ""
         ending = f" Ended={c['session_ending']}" if c.get("session_ending") else ""
@@ -310,7 +319,7 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
             set_bits = f" SetDetail=[{'; '.join(formatted_sets)}]"
         lines.append(
             f"- {c['date']} ({c['week_code']} {c['weekday']}){dl}: {c.get('session_type')} / {c.get('drill_type')} ({c.get('rope_mode')}) | "
-            f"FeelStrong={c.get('feeling_strong')}/5{slp_ok}{slp_s} RPE={c['rpe']} Pump={c['peak_pump']}{angle}{dose_sr}{ending} Grades=[{c['grades_summary']}]{set_bits}{gc}{watch_info}\n"
+            f"FeelStrong={c.get('feeling_strong')}/5{slp_ok}{slp_s}{whrv}{wrhr} RPE={c['rpe']} Pump={c['peak_pump']}{angle}{dose_sr}{ending} Grades=[{c['grades_summary']}]{set_bits}{gc}{watch_info}\n"
             f"  Summary: {c['raw_notes'][:note_max]}"
         )
 

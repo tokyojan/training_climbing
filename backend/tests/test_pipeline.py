@@ -15,11 +15,17 @@ from app.ai_coach import (
     propose_program_adaptation,
     undo_last_program_revision,
 )
-from app.analytics import compute_health_readiness_series, enrich_finger_sessions, get_dashboard_payload
-from app.db import DEFAULT_DB_PATH, PROJECT_ROOT, db_session, init_db, upsert_climbing_sessions, upsert_daily_health, upsert_finger_sessions
+from app.analytics import (
+    compute_climbing_with_watch,
+    compute_health_readiness_series,
+    compute_watch_sync_reminder,
+    enrich_finger_sessions,
+    get_dashboard_payload,
+)
+from app.db import DEFAULT_DB_PATH, PROJECT_ROOT, db_session, init_db, upsert_climbing_sessions, upsert_daily_health, upsert_finger_sessions, upsert_watch_workouts
 from app.main import app
 from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
-from app.sync_service import sync_all_sources
+from app.sync_service import _retroactively_backfill_watch_on_sessions, sync_all_sources
 
 
 def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
@@ -314,6 +320,118 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         h19 = conn.execute("SELECT sleep_total_min, sleep_score FROM daily_health WHERE date = '2026-12-19'").fetchone()
         assert h19["sleep_total_min"] == 460.0 and h19["sleep_score"] is None
 
+        # 7b. Verify retroactive Watch enrichment + Watch update reminder
+        retro_payload = {
+            "schema": "climblog-pwa-v3",
+            "entries": [
+                {
+                    "id": "v5-retro-climb",
+                    "type": "climbing",
+                    "date": "2026-12-22",
+                    "session_type": "Strength",
+                    "drill_type": "limit_bouldering",
+                    "rope_mode": "Bouldering",
+                    "rpe": 8,
+                    "peak_pump": 3,
+                    "feeling_strong": 4,
+                    "sleep_ok": True,
+                    "notes": "Logged without Watch data",
+                },
+                {
+                    "id": "v5-retro-finger",
+                    "type": "finger",
+                    "date": "2026-12-22",
+                    "protocol_type": "pickup_block",
+                    "grip_type": "half crimp",
+                    "edge_mm": 10,
+                    "sets": 3,
+                    "reps": 4,
+                    "weight_kg": 26.0,
+                    "hold_sec": 3,
+                    "rest_sec": 180,
+                    "feeling_strong": 4,
+                    "sleep_ok": True,
+                    "notes": "Finger logged before Watch sync",
+                },
+            ],
+        }
+        retro_f, retro_c = parse_pwa_payload(retro_payload)
+        upsert_finger_sessions(conn, retro_f)
+        upsert_climbing_sessions(conn, retro_c)
+
+        rem_before = compute_watch_sync_reminder(conn)
+        assert rem_before["needs_update"] is True
+        assert rem_before["workouts_missing_watch"] >= 2
+        assert "2026-12-22" in rem_before["unmatched_dates"]
+
+        upsert_daily_health(
+            conn,
+            [
+                {
+                    "date": "2026-12-22",
+                    "sleep_total_min": 465.0,
+                    "sleep_deep_min": 92.0,
+                    "sleep_rem_min": 105.0,
+                    "sleep_core_min": 268.0,
+                    "sleep_awake_min": 10.0,
+                    "sleep_score": None,
+                    "sleep_source": "Apple Watch",
+                    "bedtime_local": "23:00",
+                    "wake_local": "06:55",
+                    "timezone": "+0100",
+                    "hrv_ms": 64.0,
+                    "hrv_overnight_ms": 66.0,
+                    "rhr_bpm": 49.0,
+                    "resp_rate": 14.2,
+                    "body_mass_kg": 70.0,
+                    "body_fat_pct": None,
+                    "lean_mass_kg": None,
+                }
+            ],
+        )
+        upsert_watch_workouts(
+            conn,
+            [
+                {
+                    "external_id": "apple-climbing-2026-12-22T18:00:00",
+                    "date": "2026-12-22",
+                    "start_time": "2026-12-22 18:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 78.0,
+                    "active_kcal": 420.0,
+                    "hr_avg": 124.0,
+                    "hr_min": 88.0,
+                    "hr_max": 161.0,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "+0100",
+                    "indoor": 1,
+                }
+            ],
+        )
+        _retroactively_backfill_watch_on_sessions(conn)
+
+        rc_db = conn.execute(
+            "SELECT watch_sleep_score, duration_min FROM climbing_sessions WHERE external_id = 'pwa-v5-retro-climb'"
+        ).fetchone()
+        rf_db = conn.execute(
+            "SELECT watch_sleep_score FROM finger_sessions WHERE external_id = 'pwa-v5-retro-finger'"
+        ).fetchone()
+        assert rc_db["watch_sleep_score"] is not None and rc_db["watch_sleep_score"] >= 70
+        assert rc_db["duration_min"] == 78.0
+        assert rf_db["watch_sleep_score"] is not None and rf_db["watch_sleep_score"] >= 70
+
+        enriched_climb = compute_climbing_with_watch(conn)["sessions"]
+        retro_climb = next(x for x in enriched_climb if x["external_id"] == "pwa-v5-retro-climb")
+        assert retro_climb["watch_hrv_ms"] == 66.0
+        assert retro_climb["watch_hr_avg"] == 124.0
+        enriched_finger = enrich_finger_sessions(conn)
+        retro_finger = next(x for x in enriched_finger if x["external_id"] == "pwa-v5-retro-finger")
+        assert retro_finger["watch_hrv_ms"] == 66.0
+
+        rem_after = compute_watch_sync_reminder(conn)
+        assert rem_after["workouts_missing_watch"] == 0
+
         # 8. Verify Program Adaptation preview -> apply -> undo
         preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
         assert preview["proposed_weeks"]
@@ -348,6 +466,11 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         assert any(m["cli_model"] == "gemini-4-carbon-high" for m in st["models"])
         assert any(m["cli_model"] == "gemini-4-carbon-medium" for m in st["models"])
         assert any(m["cli_model"] == "claude-opus-5-5-high" for m in st["models"])
+        assert "watch_reminder" in st and "needs_update" in st["watch_reminder"]
+
+        r_dash = client.get("/api/dashboard")
+        assert r_dash.status_code == 200
+        assert "watch_reminder" in r_dash.json()
 
         # Verify SSE streaming endpoint emits valid data frames (using rule fallback when sandboxed)
         r_stream = client.post(
@@ -445,7 +568,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v8" in docs_sw
+    assert "climblog-pwa-v9" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html

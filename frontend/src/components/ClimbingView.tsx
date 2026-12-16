@@ -176,6 +176,11 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                           Watch Sleep {s.watch_sleep_score}/100
                         </span>
                       )}
+                      {s.watch_hrv_ms !== null && s.watch_hrv_ms !== undefined && (
+                        <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-emerald-300">
+                          HRV {Math.round(s.watch_hrv_ms)}ms
+                        </span>
+                      )}
                       {s.rpe !== null && (
                         <span className="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">
                           RPE {s.rpe}/10

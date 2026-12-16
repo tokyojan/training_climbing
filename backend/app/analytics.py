@@ -160,9 +160,13 @@ def enrich_finger_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         item["body_mass_kg"] = round(bw, 1)
         item["effective_load_kg"] = effective_load
         item["pct_bw"] = pct_bw
-        if item.get("watch_sleep_score") is None and item["date"] in health_lookup:
-            item["watch_sleep_score"] = health_lookup[item["date"]].get("sleep_score")
-        item["watch_sleep_min"] = health_lookup.get(item["date"], {}).get("sleep_total_min")
+        h_day = health_lookup.get(item["date"], {})
+        if h_day.get("sleep_score") is not None:
+            item["watch_sleep_score"] = h_day["sleep_score"]
+        item["watch_sleep_min"] = h_day.get("sleep_total_min")
+        item["watch_hrv_ms"] = h_day.get("hrv_effective_ms")
+        item["watch_rhr_bpm"] = h_day.get("rhr_bpm")
+        item["watch_readiness_score"] = h_day.get("readiness_score")
         enriched.append(item)
 
     return enriched
@@ -248,7 +252,8 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
         out["readiness_score"] = readiness
         series.append(out)
 
-    watch_days = [s for s in series if s["sleep_total_min"] is not None or s["hrv_effective_ms"] is not None]
+    sleep_watch_days = [s for s in series if s["sleep_total_min"] is not None]
+    watch_days = sleep_watch_days or [s for s in series if s["hrv_effective_ms"] is not None]
     latest = watch_days[-1] if watch_days else series[-1]
     latest_date = latest["date"]
     days_since = (date.today() - date.fromisoformat(latest_date)).days
@@ -301,8 +306,98 @@ def _build_sleep_score_lookup(conn: sqlite3.Connection) -> dict[str, dict[str, A
         row["date"]: {
             "sleep_score": row.get("sleep_score"),
             "sleep_total_min": row.get("sleep_total_min"),
+            "hrv_effective_ms": row.get("hrv_effective_ms"),
+            "rhr_bpm": row.get("rhr_bpm"),
+            "readiness_score": row.get("readiness_score"),
         }
         for row in health["series"]
+    }
+
+
+def compute_watch_sync_reminder(
+    conn: sqlite3.Connection, health: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Detect whether logged workouts or elapsed days warrant an Apple Health export.zip drop."""
+    health_data = health if health is not None else compute_health_readiness_series(conn, limit=None)
+    latest_sleep_row = conn.execute(
+        "SELECT MAX(date) AS max_d FROM daily_health WHERE sleep_total_min IS NOT NULL"
+    ).fetchone()
+    latest_watch_date = (
+        latest_sleep_row["max_d"]
+        if latest_sleep_row and latest_sleep_row["max_d"]
+        else health_data.get("latest_date")
+    )
+    days_since_sync = (
+        (date.today() - date.fromisoformat(latest_watch_date)).days
+        if latest_watch_date
+        else None
+    )
+
+    if latest_watch_date:
+        climb_missing_rows = conn.execute(
+            "SELECT DISTINCT date FROM climbing_sessions WHERE date > ? ORDER BY date ASC",
+            (latest_watch_date,),
+        ).fetchall()
+        finger_missing_rows = conn.execute(
+            "SELECT DISTINCT date FROM finger_sessions WHERE protocol_type != 'rest_skip' AND date > ? ORDER BY date ASC",
+            (latest_watch_date,),
+        ).fetchall()
+    else:
+        climb_missing_rows = conn.execute(
+            "SELECT DISTINCT date FROM climbing_sessions ORDER BY date ASC"
+        ).fetchall()
+        finger_missing_rows = conn.execute(
+            "SELECT DISTINCT date FROM finger_sessions WHERE protocol_type != 'rest_skip' ORDER BY date ASC"
+        ).fetchall()
+
+    unmatched_climbing_count = len(climb_missing_rows)
+    unmatched_finger_count = len(finger_missing_rows)
+    unmatched_dates = sorted(
+        {r["date"] for r in climb_missing_rows} | {r["date"] for r in finger_missing_rows}
+    )
+    workouts_missing_watch = unmatched_climbing_count + unmatched_finger_count
+    needs_update = bool(
+        latest_watch_date is None
+        or workouts_missing_watch > 0
+        or (days_since_sync is not None and days_since_sync >= 7)
+    )
+
+    if latest_watch_date is None:
+        title = "Import Apple Health export to unlock Watch telemetry"
+        reason = "No Apple Health sleep export found yet. Dropping export.zip automatically enriches all your logged workouts."
+    elif workouts_missing_watch > 0:
+        title = (
+            f"Update Apple Watch data ({workouts_missing_watch} logged workout"
+            f"{'s' if workouts_missing_watch != 1 else ''} missing Watch telemetry)"
+        )
+        reason = (
+            f"Your Apple Watch data ends on {latest_watch_date} ({days_since_sync}d ago). "
+            f"Export Health data whenever ready to automatically fill Sleep Score, HRV, RHR, and Watch HR on your newer workout(s)."
+        )
+    elif days_since_sync is not None and days_since_sync >= 7:
+        title = f"Apple Watch data is {days_since_sync} days old"
+        reason = (
+            f"Latest Watch export is from {latest_watch_date}. Drop a fresh export.zip anytime to keep recovery baselines current."
+        )
+    else:
+        title = f"Apple Watch data up to date ({latest_watch_date})"
+        reason = "All logged workouts are enriched with Watch sleep, HRV, RHR, and workout telemetry."
+
+    return {
+        "needs_update": needs_update,
+        "latest_watch_date": latest_watch_date,
+        "days_since_sync": days_since_sync,
+        "workouts_missing_watch": workouts_missing_watch,
+        "unmatched_climbing_count": unmatched_climbing_count,
+        "unmatched_finger_count": unmatched_finger_count,
+        "unmatched_dates": unmatched_dates,
+        "title": title,
+        "reason": reason,
+        "how_to_steps": [
+            "Open Apple Health on iPhone -> tap your Profile picture -> Export All Health Data.",
+            "Save export.zip into iCloud Drive -> training_tracker -> inbox (or drag and drop it in Sync / Inbox).",
+            "Mac auto-ingests export.zip and retroactively fills Sleep Score, HRV, RHR, and Watch HR into all past logs.",
+        ],
     }
 
 
@@ -340,9 +435,13 @@ def compute_climbing_with_watch(conn: sqlite3.Connection) -> dict[str, Any]:
             climbing_workouts_by_date.setdefault(w["date"], []).append(w)
 
     for s in sessions:
-        if s.get("watch_sleep_score") is None and s["date"] in sleep_lookup:
-            s["watch_sleep_score"] = sleep_lookup[s["date"]].get("sleep_score")
-        s["watch_sleep_min"] = sleep_lookup.get(s["date"], {}).get("sleep_total_min")
+        h_day = sleep_lookup.get(s["date"], {})
+        if h_day.get("sleep_score") is not None:
+            s["watch_sleep_score"] = h_day["sleep_score"]
+        s["watch_sleep_min"] = h_day.get("sleep_total_min")
+        s["watch_hrv_ms"] = h_day.get("hrv_effective_ms")
+        s["watch_rhr_bpm"] = h_day.get("rhr_bpm")
+        s["watch_readiness_score"] = h_day.get("readiness_score")
 
         matched = climbing_workouts_by_date.get(s["date"], [])
         s["watch_segments"] = matched
@@ -397,11 +496,7 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
         dict(r)
         for r in conn.execute("SELECT * FROM program_sessions ORDER BY date ASC, iso_weekday ASC").fetchall()
     ]
-    actual_climb = [
-        dict(r)
-        for r in conn.execute("SELECT * FROM climbing_sessions ORDER BY date ASC").fetchall()
-    ]
-    _attach_parsed_sets(actual_climb)
+    actual_climb = compute_climbing_with_watch(conn)["sessions"]
     actual_finger = enrich_finger_sessions(conn)
     revisions = [
         dict(r)
@@ -451,6 +546,7 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
         "weeks": weeks,
         "today_suggestion": suggestion,
         "revisions": revisions,
+        "watch_reminder": compute_watch_sync_reminder(conn),
     }
 
 
@@ -616,15 +712,8 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "Strength": sum(1 for s in climbing["sessions"] if s.get("session_type") == "Strength"),
     }
 
+    watch_reminder = compute_watch_sync_reminder(conn, health)
     alerts: list[dict[str, str]] = []
-    if health["days_since_sync"] is not None and health["days_since_sync"] > 3:
-        alerts.append(
-            {
-                "level": "info",
-                "title": f"Apple Watch data ends {health['latest_date']} ({health['days_since_sync']}d ago)",
-                "detail": "Sleep score, HRV, and RHR reflect your uploaded baseline archive. Drop an updated health export into data/inbox/ for fresh recovery scoring.",
-            }
-        )
 
     cur_wk = weekly["current_week_code"]
     cur_plan = next((p for p in weekly["plan_vs_actual"] if p["week_code"] == cur_wk), None)
@@ -662,6 +751,7 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
             "total_watch_climbing_workouts": len(climbing["climbing_workouts"]),
         },
         "alerts": alerts,
+        "watch_reminder": watch_reminder,
         "health": health,
         "weekly": weekly,
         "today_suggestion": program["today_suggestion"],

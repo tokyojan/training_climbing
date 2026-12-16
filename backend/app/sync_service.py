@@ -263,6 +263,56 @@ def _trigger_icloud_stub_downloads(folder: Path) -> None:
         pass
 
 
+def _retroactively_backfill_watch_on_sessions(conn: sqlite3.Connection) -> int:
+    """Retroactively populate watch_sleep_score & Watch workout durations on past sessions."""
+    from app.analytics import _build_sleep_score_lookup
+
+    lookup = _build_sleep_score_lookup(conn)
+    updated = 0
+    for day_str, info in lookup.items():
+        score = info.get("sleep_score")
+        if score is None:
+            continue
+        cur1 = conn.execute(
+            """
+            UPDATE climbing_sessions
+            SET watch_sleep_score = ?
+            WHERE date = ? AND (watch_sleep_score IS NULL OR watch_sleep_score != ?)
+            """,
+            (score, day_str, score),
+        )
+        cur2 = conn.execute(
+            """
+            UPDATE finger_sessions
+            SET watch_sleep_score = ?
+            WHERE date = ? AND (watch_sleep_score IS NULL OR watch_sleep_score != ?)
+            """,
+            (score, day_str, score),
+        )
+        updated += cur1.rowcount + cur2.rowcount
+
+    dur_rows = conn.execute(
+        """
+        SELECT date, ROUND(SUM(duration_min), 1) AS total_min
+        FROM watch_workouts
+        WHERE activity_type = 'Climbing' AND duration_min IS NOT NULL
+        GROUP BY date
+        """
+    ).fetchall()
+    for dr in dur_rows:
+        if dr["total_min"] and dr["total_min"] > 0:
+            cur3 = conn.execute(
+                """
+                UPDATE climbing_sessions
+                SET duration_min = ?
+                WHERE date = ? AND duration_min IS NULL
+                """,
+                (float(dr["total_min"]), dr["date"]),
+            )
+            updated += cur3.rowcount
+    return updated
+
+
 def sync_all_sources(
     conn: sqlite3.Connection,
     project_root: Path = PROJECT_ROOT,
@@ -415,6 +465,7 @@ def sync_all_sources(
             totals["errors"].append(f"{p.name}: {exc}")
 
     _backfill_program_finger_weights(conn)
+    _retroactively_backfill_watch_on_sessions(conn)
     if totals["files_processed"] > 0:
         set_setting(conn, "last_ingested_at", utc_now_iso())
         set_setting(conn, "last_ingested_summary", json.dumps(totals["details"][-5:]))

@@ -10,12 +10,6 @@ interface SyncModalProps {
   onSynced: () => Promise<void>;
 }
 
-function localTodayIso(): string {
-  const now = new Date();
-  const offsetMs = now.getTimezoneOffset() * 60000;
-  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
-}
-
 export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
@@ -24,13 +18,6 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
-
-  const [wDate, setWDate] = useState(localTodayIso);
-  const [wSleepHr, setWSleepHr] = useState('');
-  const [wSleepMin, setWSleepMin] = useState('');
-  const [wHrv, setWHrv] = useState('');
-  const [wRhr, setWRhr] = useState('');
-  const [wWeight, setWWeight] = useState('');
 
   useEffect(() => {
     if (!open) return;
@@ -165,47 +152,6 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
     }
   };
 
-  const handleSaveWatchCheckIn = async () => {
-    const h = wSleepHr.trim() !== '' ? Number(wSleepHr) : null;
-    const m = wSleepMin.trim() !== '' ? Number(wSleepMin) : null;
-    const sleepMin =
-      (h !== null && Number.isFinite(h)) || (m !== null && Number.isFinite(m))
-        ? Math.max(0, Math.round(((Number.isFinite(h) ? h! : 0) * 60 + (Number.isFinite(m) ? m! : 0)) * 10) / 10)
-        : null;
-    const hrvVal = wHrv.trim() !== '' && Number.isFinite(Number(wHrv)) ? Number(wHrv) : null;
-    const rhrVal = wRhr.trim() !== '' && Number.isFinite(Number(wRhr)) ? Number(wRhr) : null;
-    const wtVal = wWeight.trim() !== '' && Number.isFinite(Number(wWeight)) ? Number(wWeight) : null;
-    if (sleepMin === null && hrvVal === null && rhrVal === null && wtVal === null) {
-      setErrorMsg('Enter at least one value (Sleep hr/min, HRV, RHR, or Weight).');
-      return;
-    }
-    setBusy('watch');
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      await api.ingestHealth({
-        schema: 'climblog-health-v1',
-        date: wDate,
-        sleep_total_min: sleepMin,
-        sleep_source: 'Watch Check-In',
-        hrv_ms: hrvVal,
-        rhr_bpm: rhrVal,
-        body_mass_kg: wtVal,
-      });
-      setStatusMsg(`Saved Quick Watch Check-In for ${wDate} & updated iPhone sync bundle!`);
-      setWSleepHr('');
-      setWSleepMin('');
-      setWHrv('');
-      setWRhr('');
-      setWWeight('');
-      await onSynced();
-    } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const handleSaveIcloudPath = async () => {
     setBusy('settings');
     setErrorMsg(null);
@@ -311,76 +257,23 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
             </button>
           </div>
 
-          {/* Quick Watch Check-In */}
-          <div className="rounded-xl border border-sky-500/25 bg-slate-900/70 p-4 space-y-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-xs font-semibold text-sky-300">
-                <Moon className="h-4 w-4" />
-                Quick Watch Check-In (5 sec, no Shortcuts)
-              </span>
-              <span className="text-[11px] text-slate-400">
-                Or drop official Apple Health <code>export.zip</code> above / into iCloud inbox
-              </span>
+          {/* Apple Watch Backfill Reminder & Instructions */}
+          <div className="rounded-xl border border-sky-500/25 bg-slate-900/70 p-4 space-y-1.5 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-sky-300">
+              <Moon className="h-4 w-4" />
+              Apple Watch Export (Retroactively Updates All Workout Logs)
             </div>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
-              <input
-                type="date"
-                value={wDate}
-                onChange={(e) => setWDate(e.target.value)}
-                className="col-span-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white sm:col-span-1"
-              />
-              <input
-                type="number"
-                min={0}
-                max={16}
-                placeholder="Sleep hr"
-                value={wSleepHr}
-                onChange={(e) => setWSleepHr(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                type="number"
-                min={0}
-                max={59}
-                placeholder="Sleep min"
-                value={wSleepMin}
-                onChange={(e) => setWSleepMin(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                type="number"
-                step={0.1}
-                placeholder="HRV ms"
-                value={wHrv}
-                onChange={(e) => setWHrv(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-              />
-              <input
-                type="number"
-                placeholder="RHR bpm"
-                value={wRhr}
-                onChange={(e) => setWRhr(e.target.value)}
-                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-              />
-              <div className="flex gap-1.5">
-                <input
-                  type="number"
-                  step={0.1}
-                  placeholder="Wt kg"
-                  value={wWeight}
-                  onChange={(e) => setWWeight(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
-                />
-                <button
-                  type="button"
-                  onClick={handleSaveWatchCheckIn}
-                  disabled={busy !== null}
-                  className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
-                >
-                  Save
-                </button>
-              </div>
-            </div>
+            <p className="text-[11px] leading-relaxed text-slate-300">
+              Whenever you remember, you can export your full Apple Health archive and every logged Climbing &amp; Finger session will automatically update with Watch Sleep Score, HRV, RHR, and Watch HR:
+            </p>
+            <ol className="list-decimal space-y-0.5 pl-4 text-[11px] text-slate-300">
+              <li>
+                Open <strong>Apple Health</strong> on iPhone → tap your <strong>Profile picture</strong> → <strong>Export All Health Data</strong>.
+              </li>
+              <li>
+                Save <code>export.zip</code> into <code>iCloud Drive/training_tracker/inbox</code> (or drop it into the upload box above).
+              </li>
+            </ol>
           </div>
 
           {/* Local & iCloud Drive Paths */}
@@ -432,13 +325,8 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
               ) : null}
             </div>
 
-            <div className="border-t border-slate-800 pt-2.5 text-[11px] text-slate-300 space-y-1">
-              <div className="font-semibold text-sky-300">Full Apple Watch Backfill (Anytime, 100% Free)</div>
-              <p className="text-slate-400">
-                In iPhone <strong>Apple Health → Profile → Export All Health Data</strong>, save <code>export.zip</code> into{' '}
-                <code>iCloud Drive/training_tracker/inbox</code> (or drop it above) for full Deep/REM/Core sleep stages &amp; workouts. Then click{' '}
-                <strong>Copy Bundle for iPhone</strong> above and tap <strong>Paste</strong> in ClimbLog.
-              </p>
+            <div className="border-t border-slate-800 pt-2.5 text-[11px] text-slate-400">
+              Need your updated plan on iPhone? Click <strong>Copy Bundle for iPhone</strong> above and tap <strong>Paste</strong> in ClimbLog.
             </div>
           </div>
 

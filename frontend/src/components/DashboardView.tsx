@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -7,8 +7,8 @@ import {
   Info,
   Moon,
   Sparkles,
+  UploadCloud,
 } from 'lucide-react';
-import { api } from '../lib/api';
 import { findMethodMeta } from '../lib/methodCatalog';
 import type { DashboardPayload } from '../types';
 import { BevelTrendsPanel } from './BevelTrendsPanel';
@@ -17,64 +17,16 @@ interface DashboardViewProps {
   data: DashboardPayload;
   onGoToCoach: () => void;
   onGoToProgram: () => void;
-  onRefresh?: () => Promise<void>;
-}
-
-function localTodayIso(): string {
-  const now = new Date();
-  const offsetMs = now.getTimezoneOffset() * 60000;
-  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
+  onOpenSync?: () => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   data,
   onGoToCoach,
   onGoToProgram,
-  onRefresh,
+  onOpenSync,
 }) => {
-  const [quickOpen, setQuickOpen] = useState(false);
-  const [qDate, setQDate] = useState(localTodayIso);
-  const [qSleepHr, setQSleepHr] = useState('');
-  const [qSleepMin, setQSleepMin] = useState('');
-  const [qHrv, setQHrv] = useState('');
-  const [qRhr, setQRhr] = useState('');
-  const [qWeight, setQWeight] = useState('');
-  const [qSaving, setQSaving] = useState(false);
-
-  const handleQuickWatchSave = async () => {
-    const h = qSleepHr.trim() !== '' ? Number(qSleepHr) : null;
-    const m = qSleepMin.trim() !== '' ? Number(qSleepMin) : null;
-    const sleepMin =
-      (h !== null && Number.isFinite(h)) || (m !== null && Number.isFinite(m))
-        ? Math.max(0, Math.round(((Number.isFinite(h) ? h! : 0) * 60 + (Number.isFinite(m) ? m! : 0)) * 10) / 10)
-        : null;
-    const hrvVal = qHrv.trim() !== '' && Number.isFinite(Number(qHrv)) ? Number(qHrv) : null;
-    const rhrVal = qRhr.trim() !== '' && Number.isFinite(Number(qRhr)) ? Number(qRhr) : null;
-    const wtVal = qWeight.trim() !== '' && Number.isFinite(Number(qWeight)) ? Number(qWeight) : null;
-    if (sleepMin === null && hrvVal === null && rhrVal === null && wtVal === null) return;
-    setQSaving(true);
-    try {
-      await api.ingestHealth({
-        schema: 'climblog-health-v1',
-        date: qDate,
-        sleep_total_min: sleepMin,
-        sleep_source: 'Watch Check-In',
-        hrv_ms: hrvVal,
-        rhr_bpm: rhrVal,
-        body_mass_kg: wtVal,
-      });
-      setQuickOpen(false);
-      setQSleepHr('');
-      setQSleepMin('');
-      setQHrv('');
-      setQRhr('');
-      setQWeight('');
-      if (onRefresh) await onRefresh();
-    } finally {
-      setQSaving(false);
-    }
-  };
-  const { kpis, alerts, health, weekly, today_suggestion, recent_climbing, recent_finger } = data;
+  const { kpis, alerts, watch_reminder, health, weekly, today_suggestion, recent_climbing, recent_finger } = data;
   const latestHealth = health.latest;
   const baselines = health.baselines;
 
@@ -114,16 +66,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
               Watch Sleep Score ({health.latest_date || 'N/A'})
             </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setQuickOpen((v) => !v)}
-                className="rounded-md border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
-              >
-                {quickOpen ? 'Close' : '+ Log'}
-              </button>
-              <Moon className="h-4 w-4 text-sky-400" />
-            </div>
+            <Moon className="h-4 w-4 text-sky-400" />
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-3xl font-bold text-white">
@@ -179,71 +122,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {quickOpen && (
-        <div className="rounded-2xl border border-sky-500/30 bg-[#111827] p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs font-semibold text-sky-300">
-              Quick Watch Check-In (updates Mac &amp; iPhone sync bundle)
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
-            <input
-              type="date"
-              value={qDate}
-              onChange={(e) => setQDate(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            />
-            <input
-              type="number"
-              min={0}
-              max={16}
-              placeholder="Sleep hr"
-              value={qSleepHr}
-              onChange={(e) => setQSleepHr(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            />
-            <input
-              type="number"
-              min={0}
-              max={59}
-              placeholder="Sleep min"
-              value={qSleepMin}
-              onChange={(e) => setQSleepMin(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            />
-            <input
-              type="number"
-              step={0.1}
-              placeholder="HRV ms"
-              value={qHrv}
-              onChange={(e) => setQHrv(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            />
-            <input
-              type="number"
-              placeholder="RHR bpm"
-              value={qRhr}
-              onChange={(e) => setQRhr(e.target.value)}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-            />
-            <div className="flex gap-1.5">
-              <input
-                type="number"
-                step={0.1}
-                placeholder="Wt kg"
-                value={qWeight}
-                onChange={(e) => setQWeight(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
-              />
+      {watch_reminder?.needs_update && (
+        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-amber-200">
+                <Moon className="h-4 w-4 text-amber-400" />
+                {watch_reminder.title}
+              </div>
+              <p className="text-amber-100/90">{watch_reminder.reason}</p>
+              {watch_reminder.unmatched_dates.length > 0 && (
+                <div className="text-[11px] text-amber-300">
+                  Logged dates waiting for Watch recovery: {watch_reminder.unmatched_dates.join(', ')}
+                </div>
+              )}
+              <ol className="mt-1.5 list-decimal space-y-0.5 pl-4 text-[11px] text-slate-200">
+                {watch_reminder.how_to_steps.map((step, idx) => (
+                  <li key={idx}>{step}</li>
+                ))}
+              </ol>
+            </div>
+            {onOpenSync && (
               <button
                 type="button"
-                onClick={handleQuickWatchSave}
-                disabled={qSaving}
-                className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                onClick={onOpenSync}
+                className="flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
               >
-                {qSaving ? '...' : 'Save'}
+                <UploadCloud className="h-4 w-4" />
+                Upload / Scan export.zip
               </button>
-            </div>
+            )}
           </div>
         </div>
       )}
@@ -343,6 +251,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       {c.sleep_ok ? 'Sleep OK' : 'Sleep NOK'}
                     </span>
                   )}
+                  {c.watch_sleep_score ? (
+                    <span className="text-sky-400">Watch {c.watch_sleep_score}/100</span>
+                  ) : null}
+                  {c.watch_hrv_ms ? (
+                    <span className="text-emerald-300">HRV {Math.round(c.watch_hrv_ms)}ms</span>
+                  ) : null}
                   {c.rpe && <span className="text-amber-300">RPE {c.rpe}</span>}
                   {c.peak_pump && <span className="text-rose-300">Pump {c.peak_pump}/10</span>}
                 </div>
@@ -380,6 +294,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     {s.date} · {s.week_code} ({s.weekday})
                   </span>
                   <div className="flex items-center gap-1.5">
+                    {s.watch_sleep_score && (
+                      <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-sky-300">
+                        Watch {s.watch_sleep_score}/100
+                      </span>
+                    )}
                     {s.feeling_strong && (
                       <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-emerald-300">
                         Strong {s.feeling_strong}/5

@@ -47,6 +47,9 @@ export interface FingerSession {
   sleep_ok: number | null;
   watch_sleep_score: number | null;
   watch_sleep_min?: number | null;
+  watch_hrv_ms?: number | null;
+  watch_rhr_bpm?: number | null;
+  watch_readiness_score?: number | null;
   is_deload: number;
   warmup_ok: number;
   adherence_status: string | null;
@@ -105,6 +108,9 @@ export interface ClimbingSession {
   sleep_ok: number | null;
   watch_sleep_score: number | null;
   watch_sleep_min?: number | null;
+  watch_hrv_ms?: number | null;
+  watch_rhr_bpm?: number | null;
+  watch_readiness_score?: number | null;
   is_deload: number;
   warmup_ok: number;
   technique_cue: string | null;
@@ -171,6 +177,19 @@ export interface TodaySuggestion {
   this_week_sessions: ProgramSession[];
 }
 
+export interface WatchSyncReminder {
+  needs_update: boolean;
+  latest_watch_date: string | null;
+  days_since_sync: number | null;
+  workouts_missing_watch: number;
+  unmatched_climbing_count: number;
+  unmatched_finger_count: number;
+  unmatched_dates: string[];
+  title: string;
+  reason: string;
+  how_to_steps: string[];
+}
+
 export interface ProgramPayload {
   current_week_code: string;
   days_to_goal: number | null;
@@ -184,6 +203,7 @@ export interface ProgramPayload {
     model_used: string | null;
     summary: string;
   }>;
+  watch_reminder?: WatchSyncReminder;
 }
 
 export interface AdaptPreview {
@@ -212,6 +232,7 @@ export interface PlannedWeek {
     feeling_strong?: number | null;
     sleep_ok?: number | null;
     watch_sleep_score?: number | null;
+    watch_hrv_ms?: number | null;
     arc_minutes: number | null;
     grades_summary?: string | null;
     set_logs?: ClimbingSetLog[];
@@ -228,6 +249,7 @@ export interface PlannedWeek {
     feeling_strong?: number | null;
     sleep_ok?: number | null;
     watch_sleep_score?: number | null;
+    watch_hrv_ms?: number | null;
   }>;
 }
 
@@ -262,6 +284,7 @@ export interface DashboardPayload {
     total_watch_climbing_workouts: number;
   };
   alerts: Array<{ level: string; title: string; detail: string }>;
+  watch_reminder?: WatchSyncReminder;
   health: {
     series: DailyHealthRow[];
     latest: DailyHealthRow | null;
@@ -323,6 +346,7 @@ export interface CoachStatus {
   modes: CoachModeOption[];
   setup_commands?: string[];
   message: string;
+  watch_reminder?: WatchSyncReminder;
 }
 
 export interface StreamProgressState {

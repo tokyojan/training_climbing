@@ -8,6 +8,7 @@ import {
   EyeOff,
   Loader2,
   LogIn,
+  Moon,
   Plus,
   Send,
   ShieldCheck,
@@ -17,7 +18,11 @@ import {
 import { api } from '../lib/api';
 import type { CoachConversation, CoachMemoryItem, CoachStatus, StreamProgressState } from '../types';
 
-export const CoachView: React.FC = () => {
+interface CoachViewProps {
+  onOpenSync?: () => void;
+}
+
+export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
   const [status, setStatus] = useState<CoachStatus | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
   const [selectedMode, setSelectedMode] = useState<string>('weekly_review');
@@ -256,6 +261,26 @@ export const CoachView: React.FC = () => {
             </div>
           )}
         </div>
+
+          {status?.watch_reminder?.needs_update && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs">
+              <div className="flex items-center gap-2 text-amber-200">
+                <Moon className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  <strong>{status.watch_reminder.title}:</strong> {status.watch_reminder.reason}
+                </span>
+              </div>
+              {onOpenSync && (
+                <button
+                  type="button"
+                  onClick={onOpenSync}
+                  className="shrink-0 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+                >
+                  Update Watch Data (export.zip)
+                </button>
+              )}
+            </div>
+          )}
 
         {/* Model Selector & Modes */}
         <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5 space-y-4">

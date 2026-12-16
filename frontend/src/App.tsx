@@ -6,6 +6,7 @@ import {
   Dumbbell,
   FolderSync,
   Loader2,
+  Moon,
   Mountain,
   Smartphone,
 } from 'lucide-react';
@@ -172,6 +173,19 @@ export const App: React.FC = () => {
           </nav>
 
           <div className="flex items-center gap-2">
+            {dashboard?.watch_reminder?.needs_update && (
+              <button
+                type="button"
+                onClick={() => setSyncOpen(true)}
+                title={dashboard.watch_reminder.reason}
+                className="flex items-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+              >
+                <Moon className="h-3.5 w-3.5 text-amber-400" />
+                {dashboard.watch_reminder.workouts_missing_watch > 0
+                  ? `Watch Update (${dashboard.watch_reminder.workouts_missing_watch})`
+                  : `Watch Update (${dashboard.watch_reminder.days_since_sync ?? '?'}d)`}
+              </button>
+            )}
             {syncStatus?.icloud_active && (
               <span
                 title={`Watching ${syncStatus.icloud_inbox_dir} every ${syncStatus.auto_watch_interval_sec}s`}
@@ -209,7 +223,7 @@ export const App: React.FC = () => {
                 data={dashboard}
                 onGoToCoach={() => setTab('coach')}
                 onGoToProgram={() => setTab('program')}
-                onRefresh={() => refreshAll(true)}
+                onOpenSync={() => setSyncOpen(true)}
               />
             )}
             {tab === 'program' && (
@@ -218,9 +232,10 @@ export const App: React.FC = () => {
                   setPreselectedSession(ps);
                   setTab('logger');
                 }}
+                onOpenSync={() => setSyncOpen(true)}
               />
             )}
-            {tab === 'coach' && <CoachView />}
+            {tab === 'coach' && <CoachView onOpenSync={() => setSyncOpen(true)} />}
             {tab === 'finger' && <FingerView sessions={fingerSessions} />}
             {tab === 'climbing' && climbingData && (
               <ClimbingView

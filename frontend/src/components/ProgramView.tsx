@@ -7,6 +7,7 @@ import {
   Download,
   Edit3,
   Loader2,
+  Moon,
   PlayCircle,
   RotateCcw,
   Save,
@@ -32,9 +33,10 @@ import type {
 
 interface ProgramViewProps {
   onLogSession: (ps: ProgramSession) => void;
+  onOpenSync?: () => void;
 }
 
-export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
+export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSync }) => {
   const [program, setProgram] = useState<ProgramPayload | null>(null);
   const [coachStatus, setCoachStatus] = useState<CoachStatus | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
@@ -262,6 +264,26 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession }) => {
 
   return (
     <div className="space-y-6">
+      {program.watch_reminder?.needs_update && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs">
+          <div className="flex items-center gap-2 text-amber-200">
+            <Moon className="h-4 w-4 shrink-0 text-amber-400" />
+            <span>
+              <strong>{program.watch_reminder.title}:</strong> {program.watch_reminder.reason}
+            </span>
+          </div>
+          {onOpenSync && (
+            <button
+              type="button"
+              onClick={onOpenSync}
+              className="shrink-0 rounded-lg bg-amber-500 px-3 py-1.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+            >
+              Update Watch Data (export.zip)
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Header + 6-Pathway Principles Drawer */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

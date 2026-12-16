@@ -28,9 +28,9 @@ The standalone mobile logger is pre-built into `docs/` (configured with relative
 2. In your GitHub repo: **Settings → Pages → Build and deployment → Deploy from a branch (`main` / `/docs`)**.
 3. Open your GitHub Pages URL on iPhone Safari → tap **Share → Add to Home Screen** (`ClimbLog`).
 4. In the **ClimbLog** app on your iPhone:
-   - Log **Finger** sets (with automatic rest countdown timer, L/R RIR, Feeling Strong 1–5, Sleep OK/NOK) and **Climbing** sessions (across **Endurance**, **Power Endurance**, and **Strength** with 1–10 Pump Scale & expandable method guides) **100% offline** at any gym or crag.
-   - Tap **+ Log Watch** whenever you remember to enter Sleep (`hr`/`min`), HRV, and RHR in 5 seconds (auto-bundled with your workouts), or use **Apple Health → Profile → Export All Health Data** → save `export.zip` to `iCloud Drive/training_tracker/inbox` for full Deep/REM/Core sleep stages & Watch workouts.
+   - Log **Finger** sets (with automatic rest countdown timer, L/R RIR, Feeling Strong 1–5, Sleep OK/NOK) and **Climbing** sessions (across **Endurance**, **Power Endurance**, and **Strength** with 1–10 Pump Scale & expandable method guides) **100% offline** at any gym or crag — with zero Watch numbers to type while training.
    - Sync effortlessly between devices: tap **Copy JSON** → Mac **Sync / Inbox → Paste Phone JSON** (or **Sync** → `iCloud Drive/training_tracker/inbox`), and on Mac click **Copy Bundle for iPhone** → iPhone **Paste** (or **File** → `iphone-sync-bundle.json`).
+   - Whenever you want updated Watch Sleep Score, HRV, RHR, and Watch HR on your workouts, follow the in-app **Watch Update** reminder: open iPhone **Apple Health → Profile → Export All Health Data** → save `export.zip` to `iCloud Drive/training_tracker/inbox`. Mac automatically backfills all previously logged workouts retroactively.
 5. On your Mac, the app auto-configures `~/Library/Mobile Documents/com~apple~CloudDocs/training_tracker/inbox` (when iCloud Drive is enabled) and watches it every 10 seconds automatically.
 
 ---
