@@ -225,6 +225,8 @@ class ProgramWeekUpdateRequest(BaseModel):
 class ProgramAdaptRequest(BaseModel):
     model: str = "carbon_high"
     note: str = ""
+    conversation_id: int | None = None
+    report_markdown: str = ""
     use_rule_fallback: bool = True
 
 
@@ -373,6 +375,8 @@ async def api_adapt_program(req: ProgramAdaptRequest) -> dict[str, Any]:
                 conn,
                 model_key=req.model,
                 athlete_note=req.note,
+                conversation_id=req.conversation_id,
+                report_markdown=req.report_markdown,
                 use_rule_fallback=req.use_rule_fallback,
             )
         except RuntimeError as exc:
@@ -386,6 +390,8 @@ async def api_adapt_program_stream(req: ProgramAdaptRequest) -> StreamingRespons
             DEFAULT_DB_PATH,
             model_key=req.model,
             athlete_note=req.note,
+            conversation_id=req.conversation_id,
+            report_markdown=req.report_markdown,
             use_rule_fallback=req.use_rule_fallback,
         ),
         media_type="text/event-stream",

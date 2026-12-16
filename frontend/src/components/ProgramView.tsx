@@ -24,6 +24,7 @@ import {
 } from '../lib/methodCatalog';
 import type {
   AdaptPreview,
+  CoachConversation,
   CoachStatus,
   ProgramPayload,
   ProgramSession,
@@ -31,7 +32,8 @@ import type {
   SessionPillar,
   StreamProgressState,
 } from '../types';
-import { MarkdownContent } from './MarkdownContent';
+import { AdaptationPreviewCard } from './AdaptationPreviewCard';
+import { stripMarkdownPreview } from './MarkdownContent';
 
 interface ProgramViewProps {
   onLogSession: (ps: ProgramSession) => void;
@@ -41,9 +43,12 @@ interface ProgramViewProps {
 export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSync }) => {
   const [program, setProgram] = useState<ProgramPayload | null>(null);
   const [coachStatus, setCoachStatus] = useState<CoachStatus | null>(null);
+  const [coachReports, setCoachReports] = useState<CoachConversation[]>([]);
+  const [selectedReportId, setSelectedReportId] = useState<string>('fresh');
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
   const [adaptNote, setAdaptNote] = useState<string>('');
   const [adapting, setAdapting] = useState(false);
+  const [applyingPreview, setApplyingPreview] = useState(false);
   const [adaptProgress, setAdaptProgress] = useState<StreamProgressState | null>(null);
   const [elapsedTick, setElapsedTick] = useState(0);
   const [preview, setPreview] = useState<AdaptPreview | null>(null);
@@ -60,9 +65,14 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
 
   const loadProgram = async () => {
     try {
-      const [prog, st] = await Promise.all([api.getProgram(), api.getCoachStatus()]);
+      const [prog, st, hist] = await Promise.all([
+        api.getProgram(),
+        api.getCoachStatus(),
+        api.getCoachHistory().catch(() => ({ conversations: [] })),
+      ]);
       setProgram(prog);
       setCoachStatus(st);
+      setCoachReports(hist.conversations);
       saveOfflineProgram(prog.weeks);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -101,10 +111,12 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
     });
 
     try {
+      const chosenConvId = selectedReportId === 'fresh' ? null : Number(selectedReportId);
       const res = await api.adaptProgramStream(
         {
           model: selectedModel,
           note: adaptNote,
+          conversation_id: chosenConvId,
           use_rule_fallback: true,
         },
         (ev) => {
@@ -146,6 +158,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
 
   const handleApplyAdaptation = async () => {
     if (!preview) return;
+    setApplyingPreview(true);
     setError(null);
     try {
       const res = await api.applyProgramAdaptation({
@@ -158,6 +171,8 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
       await loadProgram();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setApplyingPreview(false);
     }
   };
 
@@ -585,24 +600,59 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
           )}
         </div>
 
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap gap-2">
-            {(coachStatus?.models || []).map((m) => (
-              <button
-                key={m.id}
-                onClick={() => setSelectedModel(m.id)}
-                className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
-                  selectedModel === m.id
-                    ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
-                    : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
-                }`}
+        <div className="space-y-3">
+          {coachReports.length > 0 && (
+            <div className="space-y-1">
+              <label
+                htmlFor="adapt-source-report"
+                className="block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
               >
-                {m.label}
-              </button>
-            ))}
-          </div>
-          <div className="text-[11px] text-slate-500">
-            Speed guide: Neon & Carbon (Medium) typically take ~20–60s · Carbon (High) thinks deeper (~2–3.5 min).
+                Base adaptation on
+              </label>
+              <select
+                id="adapt-source-report"
+                value={selectedReportId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedReportId(val);
+                  if (val !== 'fresh') {
+                    setSelectedModel('neon');
+                  }
+                }}
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="fresh">
+                  Fresh analysis from logs &amp; Watch baselines
+                </option>
+                {coachReports.slice(0, 12).map((rep) => (
+                  <option key={rep.id} value={String(rep.id)}>
+                    {rep.created_at.slice(0, 16).replace('T', ' ')} · {rep.model_requested} ({rep.mode}) —{' '}
+                    {stripMarkdownPreview(rep.response_markdown).slice(0, 65)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap gap-2">
+              {(coachStatus?.models || []).map((m) => (
+                <button
+                  key={m.id}
+                  onClick={() => setSelectedModel(m.id)}
+                  className={`rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                    selectedModel === m.id
+                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+            <div className="text-[11px] text-slate-500">
+              Speed guide: Neon &amp; Carbon (Medium) typically take ~20–60s · Carbon (High) thinks deeper (~2–3.5 min).
+            </div>
           </div>
         </div>
 
@@ -705,44 +755,12 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
 
         {/* Adaptation Diff Preview */}
         {preview && (
-          <div className="rounded-2xl border border-emerald-500/40 bg-slate-950/80 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-              <div className="text-xs font-semibold text-emerald-300">
-                Proposed Adaptation ({preview.model_used})
-              </div>
-              <div className="flex gap-2">
-                <button
-                  onClick={() => setPreview(null)}
-                  className="rounded-lg border border-slate-700 px-3 py-1 text-xs text-slate-300"
-                >
-                  Discard
-                </button>
-                <button
-                  onClick={handleApplyAdaptation}
-                  className="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500"
-                >
-                  Apply to My Program
-                </button>
-              </div>
-            </div>
-            <MarkdownContent content={preview.insights_markdown} className="text-xs" />
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {preview.proposed_weeks.map((pw) => (
-                <div key={pw.week_code} className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs">
-                  <div className="font-semibold text-white">
-                    {pw.week_code} · {pw.phase_label} {pw.is_deload ? '(DE-LOAD)' : ''}
-                  </div>
-                  <div className="mt-1.5 space-y-1 text-slate-300">
-                    {pw.sessions.map((s) => (
-                      <div key={s.id}>
-                        <strong className="text-emerald-300">{s.weekday}:</strong> {s.session_type} — {s.prescription_summary}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
+          <AdaptationPreviewCard
+            preview={preview}
+            applying={applyingPreview}
+            onApply={handleApplyAdaptation}
+            onDiscard={() => setPreview(null)}
+          />
         )}
         </div>
       )}

@@ -153,6 +153,8 @@ export interface ProgramSession {
   status: string;
   updated_by?: string;
   updated_at?: string;
+  change_type?: 'updated' | 'unchanged' | 'new';
+  previous_summary?: string | null;
 }
 
 export interface ProgramWeek {
@@ -209,6 +211,8 @@ export interface ProgramPayload {
 export interface AdaptPreview {
   model_used: string;
   used_llm: boolean;
+  source_conversation_id?: number | null;
+  duration_sec?: number;
   insights_markdown: string;
   proposed_weeks: ProgramWeek[];
 }

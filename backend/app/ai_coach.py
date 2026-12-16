@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import AsyncIterator
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -250,8 +251,8 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         for ps in pw.get("sessions", []):
             f_str = f" + Finger: {ps['finger_prescription']}" if ps["include_finger"] and ps["finger_prescription"] else ""
             lines.append(
-                f"- {ps['weekday']} ({ps['date']}) [{ps['status']}]: {ps['session_type']} → {ps['drill_type']} "
-                f"({ps['rope_mode'] or 'General'}) | {ps['prescription_summary']}{f_str}"
+                f"- [id={ps['id']}] {ps['weekday']} ({ps['date']}, iso_day={ps['iso_weekday']}) [{ps['status']}]: "
+                f"{ps['session_type']} → {ps['drill_type']} ({ps['rope_mode'] or 'General'}) | {ps['prescription_summary']}{f_str}"
             )
         for ac in pw.get("actual_climbing", []):
             slp = f" SleepOK={'OK' if ac.get('sleep_ok') == 1 else ('NOK' if ac.get('sleep_ok') == 0 else '?')}"
@@ -375,19 +376,368 @@ def _build_coach_prompt(mode: str, question: str, context_pack: str) -> str:
     )
 
 
-def _build_adaptation_prompt(context_pack: str, cur_wk: str, athlete_note: str) -> str:
+def _resolve_source_report(
+    conn: sqlite3.Connection,
+    conversation_id: int | None = None,
+    report_markdown: str = "",
+) -> dict[str, Any] | None:
+    if conversation_id is not None:
+        row = conn.execute(
+            "SELECT id, created_at, model_requested, mode, prompt_question, response_markdown "
+            "FROM coach_conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+        if not report_markdown.strip():
+            raise RuntimeError(f"Saved coach report #{conversation_id} was not found.")
+    if report_markdown.strip():
+        return {
+            "id": conversation_id,
+            "created_at": utc_now_iso(),
+            "model_requested": "AI Coach Report",
+            "mode": "report",
+            "prompt_question": "",
+            "response_markdown": report_markdown.strip(),
+        }
+    return None
+
+
+_WEEKDAY_TO_ISO = {
+    "monday": 1,
+    "mon": 1,
+    "tuesday": 2,
+    "tue": 2,
+    "wednesday": 3,
+    "wed": 3,
+    "thursday": 4,
+    "thu": 4,
+    "friday": 5,
+    "fri": 5,
+    "saturday": 6,
+    "sat": 6,
+    "sunday": 7,
+    "sun": 7,
+    "weekend": 6,
+}
+
+_ISO_TO_WEEKDAY = {
+    1: "Monday",
+    2: "Tuesday",
+    3: "Wednesday",
+    4: "Thursday",
+    5: "Friday",
+    6: "Saturday",
+    7: "Sunday",
+}
+
+
+def _is_valid_iso_date(val: Any) -> bool:
+    if not isinstance(val, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val.strip()):
+        return False
+    try:
+        date.fromisoformat(val.strip())
+        return True
+    except ValueError:
+        return False
+
+
+def _canonicalize_session_type_and_drill(
+    raw_type: Any, raw_drill: Any
+) -> tuple[str, str]:
+    type_lookup = {k.lower(): k for k in CLIMBING_METHOD_CATALOG}
+    drill_to_type: dict[str, str] = {}
+    drill_by_key: dict[str, str] = {}
+    for stype, items in CLIMBING_METHOD_CATALOG.items():
+        for item in items:
+            did = item["id"]
+            drill_to_type[did.lower()] = stype
+            drill_by_key[did.lower()] = did
+            drill_by_key[item["label"].lower()] = did
+
+    drill_key = str(raw_drill or "").strip().lower()
+    canonical_drill = drill_by_key.get(drill_key)
+    if not canonical_drill and drill_key:
+        for known_key, canonical_id in drill_by_key.items():
+            if drill_key in known_key or known_key in drill_key:
+                canonical_drill = canonical_id
+                break
+
+    stype_key = str(raw_type or "").strip().lower()
+    canonical_type = type_lookup.get(stype_key)
+    if not canonical_type and canonical_drill:
+        canonical_type = drill_to_type.get(canonical_drill.lower())
+    if not canonical_type:
+        if "power" in stype_key:
+            canonical_type = "Power Endurance"
+        elif "strength" in stype_key or "boulder" in stype_key:
+            canonical_type = "Strength"
+        else:
+            canonical_type = "Endurance"
+
+    if not canonical_drill:
+        default_items = CLIMBING_METHOD_CATALOG.get(canonical_type) or []
+        canonical_drill = default_items[0]["id"] if default_items else (str(raw_drill or "arc").strip() or "arc")
+
+    return canonical_type, canonical_drill
+
+
+def _normalize_proposed_weeks(
+    conn: sqlite3.Connection, raw_weeks: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    normalized_weeks: list[dict[str, Any]] = []
+
+    for pw in raw_weeks:
+        if not isinstance(pw, dict):
+            continue
+        wk_code = str(pw.get("week_code") or "").strip()
+        if not wk_code:
+            continue
+
+        existing_wk_row = conn.execute(
+            "SELECT * FROM program_weeks WHERE week_code = ?", (wk_code,)
+        ).fetchone()
+        existing_wk = dict(existing_wk_row) if existing_wk_row else None
+        existing_sessions = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM program_sessions WHERE week_code = ? ORDER BY date ASC, iso_weekday ASC",
+                (wk_code,),
+            ).fetchall()
+        ]
+        used_existing_ids: set[str] = set()
+
+        start_date_str = str(pw.get("start_date") or "").strip()
+        if not _is_valid_iso_date(start_date_str):
+            start_date_str = (existing_wk or {}).get("start_date") or "2026-12-14"
+        date_range = str(pw.get("date_range") or "").strip() or (existing_wk or {}).get("date_range") or wk_code
+        phase_label = str(pw.get("phase_label") or "").strip() or (existing_wk or {}).get("phase_label") or "Training Block"
+        wk_deload = int(pw.get("is_deload", (existing_wk or {}).get("is_deload", 0)) or 0)
+        week_notes = pw.get("week_notes")
+        if week_notes is None:
+            week_notes = (existing_wk or {}).get("week_notes", "")
+
+        normalized_sessions: list[dict[str, Any]] = []
+        week_changed = False
+
+        for ps in pw.get("sessions") or []:
+            if not isinstance(ps, dict):
+                continue
+            raw_id = str(ps.get("id") or "").strip()
+            raw_date = str(ps.get("date") or "").strip()
+            raw_weekday = str(ps.get("weekday") or "").strip()
+            raw_weekday_low = raw_weekday.lower()
+
+            matched_es: dict[str, Any] | None = None
+            # 1. Exact id match
+            if raw_id:
+                matched_es = next(
+                    (e for e in existing_sessions if e["id"] == raw_id and e["id"] not in used_existing_ids),
+                    None,
+                )
+            # 2. Exact YYYY-MM-DD date match
+            if matched_es is None and _is_valid_iso_date(raw_date):
+                matched_es = next(
+                    (e for e in existing_sessions if e["date"] == raw_date and e["id"] not in used_existing_ids),
+                    None,
+                )
+            # 3. Case-insensitive weekday or weekend match
+            if matched_es is None and raw_weekday_low:
+                matched_es = next(
+                    (
+                        e
+                        for e in existing_sessions
+                        if e["id"] not in used_existing_ids
+                        and (e.get("weekday") or "").strip().lower() == raw_weekday_low
+                    ),
+                    None,
+                )
+            if matched_es is None and raw_weekday_low in {"saturday", "sunday", "weekend"}:
+                matched_es = next(
+                    (
+                        e
+                        for e in existing_sessions
+                        if e["id"] not in used_existing_ids and int(e.get("iso_weekday") or 0) in (6, 7)
+                    ),
+                    None,
+                )
+
+            canonical_type, canonical_drill = _canonicalize_session_type_and_drill(
+                ps.get("session_type"), ps.get("drill_type")
+            )
+
+            iso_day = _WEEKDAY_TO_ISO.get(raw_weekday_low)
+            if iso_day is None and ps.get("iso_weekday") is not None:
+                try:
+                    cand = int(ps["iso_weekday"])
+                    if 1 <= cand <= 7:
+                        iso_day = cand
+                except (TypeError, ValueError):
+                    pass
+            if iso_day is None and matched_es is not None:
+                iso_day = int(matched_es.get("iso_weekday") or 2)
+            if iso_day is None:
+                iso_day = 6
+
+            weekday_label = raw_weekday if raw_weekday and raw_weekday_low != "weekend" else _ISO_TO_WEEKDAY.get(iso_day, "Saturday")
+
+            if matched_es is not None:
+                used_existing_ids.add(matched_es["id"])
+                sess_id = matched_es["id"]
+                if iso_day == int(matched_es.get("iso_weekday") or iso_day):
+                    sess_date = matched_es["date"]
+                elif _is_valid_iso_date(raw_date):
+                    sess_date = raw_date
+                elif _is_valid_iso_date(start_date_str):
+                    sess_date = (date.fromisoformat(start_date_str) + timedelta(days=iso_day - 1)).isoformat()
+                else:
+                    sess_date = matched_es["date"]
+
+                preserved_status = (
+                    matched_es["status"]
+                    if matched_es.get("status") in ("completed", "modified")
+                    else (ps.get("status") or "planned")
+                )
+
+                rope_mode = ps.get("rope_mode") if ps.get("rope_mode") is not None else matched_es.get("rope_mode")
+                prescription_summary = str(ps.get("prescription_summary") or matched_es.get("prescription_summary") or "").strip()
+                include_finger = int(ps.get("include_finger", matched_es.get("include_finger", 0)) or 0)
+                finger_prescription = ps.get("finger_prescription")
+                if finger_prescription is None and include_finger:
+                    finger_prescription = matched_es.get("finger_prescription")
+                sess_deload = int(ps.get("is_deload", wk_deload) or 0)
+
+                is_diff = any(
+                    [
+                        canonical_type != (matched_es.get("session_type") or ""),
+                        canonical_drill != (matched_es.get("drill_type") or ""),
+                        (rope_mode or "") != (matched_es.get("rope_mode") or ""),
+                        prescription_summary != (matched_es.get("prescription_summary") or ""),
+                        include_finger != int(matched_es.get("include_finger") or 0),
+                        (finger_prescription or "") != (matched_es.get("finger_prescription") or ""),
+                        sess_deload != int(matched_es.get("is_deload") or 0),
+                    ]
+                )
+                change_type = "updated" if is_diff else "unchanged"
+                previous_summary = matched_es.get("prescription_summary")
+                if is_diff:
+                    week_changed = True
+            else:
+                slug = re.sub(r"[^a-z0-9]+", "-", weekday_label.lower()).strip("-") or "session"
+                sess_id = raw_id or f"prog-{wk_code}-{slug}"
+                if _is_valid_iso_date(raw_date):
+                    sess_date = raw_date
+                elif _is_valid_iso_date(start_date_str):
+                    sess_date = (date.fromisoformat(start_date_str) + timedelta(days=iso_day - 1)).isoformat()
+                else:
+                    sess_date = start_date_str
+                preserved_status = ps.get("status") or "planned"
+                rope_mode = ps.get("rope_mode")
+                prescription_summary = str(ps.get("prescription_summary") or "").strip()
+                include_finger = int(ps.get("include_finger", 0) or 0)
+                finger_prescription = ps.get("finger_prescription")
+                sess_deload = int(ps.get("is_deload", wk_deload) or 0)
+                change_type = "new"
+                previous_summary = None
+                week_changed = True
+
+            normalized_sessions.append(
+                {
+                    **ps,
+                    "id": sess_id,
+                    "week_code": wk_code,
+                    "weekday": weekday_label,
+                    "iso_weekday": iso_day,
+                    "date": sess_date,
+                    "is_deload": sess_deload,
+                    "session_type": canonical_type,
+                    "drill_type": canonical_drill,
+                    "rope_mode": rope_mode,
+                    "target_dose": ps.get("target_dose") or prescription_summary,
+                    "prescription_summary": prescription_summary,
+                    "stop_rule": ps.get("stop_rule"),
+                    "technique_cue": ps.get("technique_cue"),
+                    "include_finger": include_finger,
+                    "finger_prescription": finger_prescription,
+                    "finger_protocol": ps.get("finger_protocol") or ("pickup_block" if include_finger else None),
+                    "finger_edge_mm": ps.get("finger_edge_mm") or (10.0 if include_finger else None),
+                    "finger_sets": ps.get("finger_sets"),
+                    "finger_reps": ps.get("finger_reps"),
+                    "finger_weight_kg": ps.get("finger_weight_kg"),
+                    "status": preserved_status,
+                    "change_type": change_type,
+                    "previous_summary": previous_summary,
+                }
+            )
+
+        if existing_wk is None or wk_deload != int(existing_wk.get("is_deload") or 0):
+            week_changed = True
+
+        normalized_weeks.append(
+            {
+                "week_code": wk_code,
+                "date_range": date_range,
+                "start_date": start_date_str,
+                "phase_label": phase_label,
+                "is_deload": wk_deload,
+                "week_notes": week_notes,
+                "sessions": normalized_sessions,
+                "changed": bool(pw.get("changed", week_changed)),
+            }
+        )
+
+    return normalized_weeks
+
+
+def _build_adaptation_prompt(
+    context_pack: str,
+    cur_wk: str,
+    athlete_note: str,
+    source_report: dict[str, Any] | None = None,
+) -> str:
     valid_drills = {
         stype: [d["id"] for d in items] for stype, items in CLIMBING_METHOD_CATALOG.items()
     }
+    if source_report:
+        report_excerpt = (source_report.get("response_markdown") or "").strip()[:12000]
+        report_header = (
+            f"## SOURCE AI COACH ANALYSIS REPORT "
+            f"({source_report.get('model_requested', 'AI Coach')} · {source_report.get('mode', 'review')} · {source_report.get('created_at', '')})\n"
+            f"{report_excerpt}\n\n"
+        )
+        task_instruction = (
+            "Translate the recommendations in the SOURCE AI COACH ANALYSIS REPORT below into concrete `proposed_weeks` JSON "
+            f"starting from {cur_wk} (include {cur_wk} if remaining planned days in the current week are adjusted in the report, "
+            "plus the next 1 to 2 upcoming weeks; maximum 3 weeks total) using clear, simple English.\n"
+            "CRITICAL: Reuse exact existing `[id=...]` session IDs from Section 2 (`DYNAMIC PROGRAM`) when updating existing planned days, "
+            "leave already `[completed]` or `[modified]` days unchanged unless explicitly revised, and faithfully reflect the report's session types, "
+            "drill_type methods, rope modes, sets/duration, stop rules, de-load tags, and finger pickup loads/sets/reps.\n"
+        )
+        note_line = (
+            f"Additional athlete override note: {athlete_note}\n\n"
+            if athlete_note
+            else "Additional athlete override note: None (follow the AI Coach Analysis Report accurately).\n\n"
+        )
+    else:
+        report_header = ""
+        task_instruction = (
+            "Review the Athlete Context Pack and return ONLY a valid JSON object adapting ONLY the next 2 to 3 upcoming weeks "
+            f"starting from {cur_wk} (maximum 3 weeks in proposed_weeks) using clear, simple English.\n"
+            "Reuse exact existing `[id=...]` session IDs from Section 2 (`DYNAMIC PROGRAM`) when updating existing planned days.\n"
+        )
+        note_line = (
+            f"Athlete request / context note: {athlete_note or 'Optimize the next 2–3 weeks based on recent Feeling Strong scores, Sleep OK/NOK, Pump, RPE, and the active training goal.'}\n\n"
+        )
+
     return (
         "You are an elite sport climbing & finger-strength coach.\n"
         "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads.\n"
-        "Review the Athlete Context Pack and return ONLY a valid JSON object adapting ONLY the next 2 to 3 upcoming weeks "
-        f"starting from {cur_wk} (maximum 3 weeks in proposed_weeks) using clear, simple English.\n"
+        f"{task_instruction}"
         "Keep insights_markdown to 3–5 concise bullet points, and keep each prescription_summary and stop_rule to 1–2 short, clear sentences.\n"
         "Valid session_type values: 'Endurance', 'Power Endurance', 'Strength'.\n"
         f"Valid drill_type IDs by session_type: {json.dumps(valid_drills)}.\n\n"
-        f"Athlete request / context note: {athlete_note or 'Optimize the next 2–3 weeks based on recent Feeling Strong scores, Sleep OK/NOK, Pump, RPE, and the active training goal.'}\n\n"
+        f"{note_line}"
+        f"{report_header}"
         "Return ONLY valid JSON with this exact structure:\n"
         "{\n"
         '  "insights_markdown": "## Summary\\n- Bullet 1\\n- Bullet 2",\n'
@@ -713,17 +1063,38 @@ async def stream_coach_query_sse(
         yield _sse({"type": "error", "message": str(exc)})
 
 
-def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_note: str = "") -> dict[str, Any]:
+def generate_rule_based_adaptation_preview(
+    conn: sqlite3.Connection,
+    athlete_note: str = "",
+    source_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Deterministic 6-Pathway adaptation engine (used as preview / fallback if agy isn't signed in)."""
     program = get_program_payload(conn)
     cur_wk = program["current_week_code"]
     climbing = compute_climbing_with_watch(conn)["sessions"]
     finger = enrich_finger_sessions(conn)
 
+    report_text = (source_report or {}).get("response_markdown", "") or ""
+    report_low = report_text.lower()
+    note_low = (athlete_note or "").lower()
+    combined_low = f"{note_low}\n{report_low}"
+
     recent_climb = climbing[-4:]
     low_feel_recent = [c for c in recent_climb if c.get("feeling_strong") is not None and c["feeling_strong"] <= 2]
     latest_finger = next((f for f in reversed(finger) if f["protocol_type"] == "pickup_block" and f["weight_kg"]), None)
     safe_load = latest_finger["weight_kg"] if latest_finger else 25.0
+    if report_low:
+        kg_matches = [
+            float(m)
+            for m in re.findall(r"\b(\d{1,2}(?:\.\d+)?)\s*kg\b", report_low)
+            if 10.0 <= float(m) <= 55.0
+        ]
+        if kg_matches:
+            safe_load = kg_matches[0]
+
+    wants_deload = ("deload" in combined_low) or ("de-load" in combined_low)
+    wants_arc = "arc" in report_low or bool(low_feel_recent)
+    wants_double_laps = "double laps" in report_low or "double lap" in report_low or bool(low_feel_recent)
 
     upcoming_weeks = [w for w in program["weeks"] if w["week_code"] >= cur_wk][:4]
     target_wk_code = (
@@ -740,19 +1111,20 @@ def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_not
 
         for ps in w.get("sessions", []):
             updated_ps = dict(ps)
-            if low_feel_recent and target_wk_code and wk_code == target_wk_code and ps["weekday"] == "Tuesday":
+            if wants_arc and target_wk_code and wk_code == target_wk_code and ps["weekday"] == "Tuesday":
+                updated_ps["session_type"] = "Endurance"
+                updated_ps["drill_type"] = "arc"
                 updated_ps["finger_sets"] = 2
                 updated_ps["finger_reps"] = 4
                 updated_ps["finger_weight_kg"] = safe_load
                 updated_ps["finger_prescription"] = f"Pickup Block 2×4 @ {safe_load} kg (10mm Half Crimp) — controlled load"
                 updated_ps["prescription_summary"] = (
-                    f"Endurance ARC 2 sets × 20–24 min (keep Pump ≤ 3/10) + controlled pickups 2×4 @ {safe_load}kg. "
-                    f"Adapted from higher volume due to low Feeling Strong in {cur_wk}."
+                    f"Endurance ARC 2 sets × 20–24 min (keep Pump ≤ 3/10) + controlled pickups 2×4 @ {safe_load}kg."
                 )
                 changed = True
-            elif low_feel_recent and target_wk_code and wk_code == target_wk_code and ps["weekday"] == "Thursday":
+            elif wants_double_laps and target_wk_code and wk_code == target_wk_code and ps["weekday"] == "Thursday":
                 updated_ps["session_type"] = "Power Endurance"
-                updated_ps["drill_type"] = "routes_2x4"
+                updated_ps["drill_type"] = "double_laps"
                 updated_ps["rope_mode"] = "Mixed Lead + TR"
                 updated_ps["prescription_summary"] = (
                     "2 sets Modified Double Laps (familiar route + easy recovery lap, rest 8–10m). "
@@ -760,7 +1132,7 @@ def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_not
                 )
                 changed = True
 
-            if athlete_note and "deload" in athlete_note.lower() and wk_code == cur_wk:
+            if wants_deload and wk_code == cur_wk:
                 updated_ps["is_deload"] = 1
                 changed = True
 
@@ -773,12 +1145,15 @@ def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_not
                     "date_range": w["date_range"],
                     "start_date": w["start_date"],
                     "phase_label": w["phase_label"],
-                    "is_deload": 1 if (athlete_note and "deload" in athlete_note.lower() and wk_code == cur_wk) else w["is_deload"],
+                    "is_deload": 1 if (wants_deload and wk_code == cur_wk) else w["is_deload"],
                     "week_notes": w.get("week_notes", ""),
                     "sessions": new_sessions,
                     "changed": changed,
                 }
             )
+
+    raw_selected = [w for w in proposed_changes if w["changed"]] or proposed_changes[:2]
+    normalized_weeks = _normalize_proposed_weeks(conn, raw_selected)
 
     insights = [
         "### Program Adaptation Insights (6-Pathway Rule Engine)",
@@ -786,14 +1161,20 @@ def generate_rule_based_adaptation_preview(conn: sqlite3.Connection, athlete_not
         f"- **Finger Calibration (R22):** Holding `10mm` half-crimp pickups steady at **{safe_load} kg** (`2×4`) until `Feeling Strong ≥ 4/5`.",
         f"- **Thursday Power Endurance (R24):** Tuned `{target_wk_code or cur_wk}` Thursday to **2× Modified Double Laps (Mixed Lead + TR)** with full `8–10 min` rests before adding extra sets.",
     ]
+    if source_report:
+        insights.insert(
+            1,
+            f"- **Converted from AI Coach Report:** {source_report.get('model_requested', 'AI Coach')} (`{source_report.get('mode', 'review')}`)",
+        )
     if athlete_note:
         insights.append(f"- **Athlete Note Considered:** _{athlete_note}_")
 
     return {
         "model_used": "6-Pathway Rule Engine (Local Preview)",
         "used_llm": False,
+        "source_conversation_id": source_report.get("id") if source_report else None,
         "insights_markdown": "\n".join(insights),
-        "proposed_weeks": [w for w in proposed_changes if w["changed"]] or proposed_changes[:2],
+        "proposed_weeks": normalized_weeks,
     }
 
 
@@ -809,12 +1190,17 @@ async def propose_program_adaptation(
     conn: sqlite3.Connection,
     model_key: str = "carbon_high",
     athlete_note: str = "",
+    conversation_id: int | None = None,
+    report_markdown: str = "",
     use_rule_fallback: bool = True,
 ) -> dict[str, Any]:
+    source_report = _resolve_source_report(conn, conversation_id=conversation_id, report_markdown=report_markdown)
     status = await get_agy_status(conn)
     if not status["agy_found"] or not status["authenticated"]:
         if use_rule_fallback:
-            return generate_rule_based_adaptation_preview(conn, athlete_note=athlete_note)
+            return generate_rule_based_adaptation_preview(
+                conn, athlete_note=athlete_note, source_report=source_report
+            )
         raise RuntimeError(status["message"])
 
     model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS.get(model_key, MODEL_OPTIONS["carbon_high"]))
@@ -822,7 +1208,9 @@ async def propose_program_adaptation(
 
     weekly = compute_weekly_summary_and_plan(conn)
     context_pack = build_coach_context_pack(conn, compact=True)
-    prompt = _build_adaptation_prompt(context_pack, weekly["current_week_code"], athlete_note)
+    prompt = _build_adaptation_prompt(
+        context_pack, weekly["current_week_code"], athlete_note, source_report=source_report
+    )
 
     rc, stdout, stderr = await _run_cmd(
         [
@@ -841,11 +1229,13 @@ async def propose_program_adaptation(
         raise RuntimeError(_format_cli_error(model_cfg["label"], cli_model, stderr or stdout, rc))
 
     data = _parse_adaptation_json(stdout)
+    normalized_weeks = _normalize_proposed_weeks(conn, data.get("proposed_weeks", []))
     return {
         "model_used": f"{model_cfg['label']} ({cli_model})",
         "used_llm": True,
+        "source_conversation_id": source_report.get("id") if source_report else None,
         "insights_markdown": data.get("insights_markdown", ""),
-        "proposed_weeks": data.get("proposed_weeks", []),
+        "proposed_weeks": normalized_weeks,
     }
 
 
@@ -853,6 +1243,8 @@ async def stream_program_adaptation_sse(
     db_path: Path,
     model_key: str = "carbon_high",
     athlete_note: str = "",
+    conversation_id: int | None = None,
+    report_markdown: str = "",
     use_rule_fallback: bool = True,
 ) -> AsyncIterator[str]:
     if model_key not in MODEL_OPTIONS:
@@ -860,10 +1252,15 @@ async def stream_program_adaptation_sse(
 
     try:
         with db_session(db_path) as conn:
+            source_report = _resolve_source_report(
+                conn, conversation_id=conversation_id, report_markdown=report_markdown
+            )
             status = await get_agy_status(conn)
             if not status["agy_found"] or not status["authenticated"]:
                 if use_rule_fallback:
-                    preview = generate_rule_based_adaptation_preview(conn, athlete_note=athlete_note)
+                    preview = generate_rule_based_adaptation_preview(
+                        conn, athlete_note=athlete_note, source_report=source_report
+                    )
                     yield _sse({"type": "done", "payload": preview})
                     return
                 yield _sse({"type": "error", "message": status["message"]})
@@ -875,14 +1272,21 @@ async def stream_program_adaptation_sse(
             context_pack = build_coach_context_pack(conn, compact=True)
             cur_wk = weekly["current_week_code"]
 
+        prep_msg = (
+            f"Prepared AI Coach report + training context ({len(context_pack.splitlines())} lines) for {cur_wk}..."
+            if source_report
+            else f"Prepared compact training context ({len(context_pack.splitlines())} lines) for {cur_wk}..."
+        )
         yield _sse({
             "type": "stage",
             "stage": "preparing",
-            "message": f"Prepared compact training context ({len(context_pack.splitlines())} lines) for {cur_wk}...",
+            "message": prep_msg,
             "elapsed_sec": 0.1,
         })
 
-        prompt = _build_adaptation_prompt(context_pack, cur_wk, athlete_note)
+        prompt = _build_adaptation_prompt(
+            context_pack, cur_wk, athlete_note, source_report=source_report
+        )
         final_item: dict[str, Any] | None = None
         async for ev in _stream_agy_prompt(status["agy_path"], cli_model, model_cfg["label"], prompt):
             if ev["type"] == "_final":
@@ -894,13 +1298,16 @@ async def stream_program_adaptation_sse(
             raise RuntimeError("Adaptation stream ended unexpectedly without a final payload.")
 
         data = _parse_adaptation_json(final_item["text"])
+        with db_session(db_path) as conn:
+            normalized_weeks = _normalize_proposed_weeks(conn, data.get("proposed_weeks", []))
         yield _sse({
             "type": "done",
             "payload": {
                 "model_used": f"{model_cfg['label']} ({cli_model})",
                 "used_llm": True,
+                "source_conversation_id": source_report.get("id") if source_report else None,
                 "insights_markdown": data.get("insights_markdown", ""),
-                "proposed_weeks": data.get("proposed_weeks", []),
+                "proposed_weeks": normalized_weeks,
                 "duration_sec": final_item["elapsed_sec"],
             },
         })
@@ -923,11 +1330,12 @@ def apply_program_adaptation(
         (utc_now_iso(), model_used, summary[:500], snapshot),
     )
 
+    normalized_weeks = _normalize_proposed_weeks(conn, proposed_weeks)
     weeks_to_upsert: list[dict[str, Any]] = []
     sessions_to_upsert: list[dict[str, Any]] = []
     now = utc_now_iso()
 
-    for pw in proposed_weeks:
+    for pw in normalized_weeks:
         wk = pw["week_code"]
         existing_wk = conn.execute("SELECT * FROM program_weeks WHERE week_code = ?", (wk,)).fetchone()
         weeks_to_upsert.append(

@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   Brain,
   Check,
+  CheckCircle2,
   Copy,
   Eye,
   EyeOff,
@@ -10,20 +12,36 @@ import {
   LogIn,
   Moon,
   Plus,
+  RotateCcw,
   Send,
   ShieldCheck,
+  Sparkles,
   Square,
   Trash2,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import type { CoachConversation, CoachMemoryItem, CoachStatus, StreamProgressState } from '../types';
+import { saveOfflineProgram } from '../lib/methodCatalog';
+import type {
+  AdaptPreview,
+  CoachConversation,
+  CoachMemoryItem,
+  CoachStatus,
+  StreamProgressState,
+} from '../types';
+import { AdaptationPreviewCard } from './AdaptationPreviewCard';
 import { MarkdownContent, stripMarkdownPreview } from './MarkdownContent';
 
 interface CoachViewProps {
   onOpenSync?: () => void;
+  onGoToProgram?: () => void;
+  onProgramUpdated?: () => void;
 }
 
-export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
+export const CoachView: React.FC<CoachViewProps> = ({
+  onOpenSync,
+  onGoToProgram,
+  onProgramUpdated,
+}) => {
   const [status, setStatus] = useState<CoachStatus | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
   const [selectedMode, setSelectedMode] = useState<string>('weekly_review');
@@ -45,6 +63,18 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
   const [copiedCtx, setCopiedCtx] = useState(false);
   const [copiedReport, setCopiedReport] = useState(false);
 
+  // Convert active AI Coach report into a concrete Program adaptation
+  const [planModel, setPlanModel] = useState<string>('neon');
+  const [planNote, setPlanNote] = useState<string>('');
+  const [adaptingPlan, setAdaptingPlan] = useState(false);
+  const [planProgress, setPlanProgress] = useState<StreamProgressState | null>(null);
+  const [planElapsedTick, setPlanElapsedTick] = useState(0);
+  const [planPreview, setPlanPreview] = useState<AdaptPreview | null>(null);
+  const [applyingPlan, setApplyingPlan] = useState(false);
+  const [planResult, setPlanResult] = useState<string | null>(null);
+  const [planError, setPlanError] = useState<string | null>(null);
+  const planAbortRef = useRef<AbortController | null>(null);
+
   const loadAll = async () => {
     try {
       const [st, hist, mem] = await Promise.all([
@@ -65,8 +95,30 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
 
   useEffect(() => {
     loadAll();
-    return () => abortRef.current?.abort();
+    return () => {
+      abortRef.current?.abort();
+      planAbortRef.current?.abort();
+    };
   }, []);
+
+  useEffect(() => {
+    setPlanPreview(null);
+    setPlanResult(null);
+    setPlanError(null);
+  }, [activeConv?.id]);
+
+  useEffect(() => {
+    if (!planAdaptingOrZero(adaptingPlan)) {
+      setPlanElapsedTick(0);
+      return;
+    }
+    const id = window.setInterval(() => setPlanElapsedTick((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [adaptingPlan]);
+
+  function planAdaptingOrZero(v: boolean): boolean {
+    return v;
+  }
 
   useEffect(() => {
     if (!loading) {
@@ -121,6 +173,114 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
     await navigator.clipboard.writeText(activeConv.response_markdown);
     setCopiedReport(true);
     setTimeout(() => setCopiedReport(false), 2000);
+  };
+
+  const handleGeneratePlanFromReport = async () => {
+    if (!activeConv) return;
+    planAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    planAbortRef.current = ctrl;
+
+    setAdaptingPlan(true);
+    setPlanError(null);
+    setPlanResult(null);
+    setPlanElapsedTick(0);
+    setPlanProgress({
+      stage: 'preparing',
+      message: 'Reading this AI Coach report & matching upcoming program weeks...',
+      elapsed_sec: 0,
+      chars_received: 0,
+      streamed_text: '',
+    });
+
+    try {
+      const res = await api.adaptProgramStream(
+        {
+          model: planModel,
+          note: planNote,
+          conversation_id: activeConv.id > 0 ? activeConv.id : null,
+          report_markdown: activeConv.response_markdown,
+          use_rule_fallback: true,
+        },
+        (ev) => {
+          setPlanProgress((prev) => {
+            const base: StreamProgressState = prev ?? {
+              stage: 'preparing',
+              message: 'Connecting...',
+              elapsed_sec: 0,
+              chars_received: 0,
+              streamed_text: '',
+            };
+            return {
+              stage: ev.stage || base.stage,
+              message: ev.message || base.message,
+              elapsed_sec: ev.elapsed_sec ?? base.elapsed_sec,
+              chars_received: ev.chars_received ?? base.chars_received,
+              streamed_text: ev.delta ? base.streamed_text + ev.delta : base.streamed_text,
+            };
+          });
+        },
+        ctrl.signal
+      );
+      setPlanPreview(res);
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        setPlanError('Plan conversion cancelled.');
+      } else {
+        setPlanError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      planAbortRef.current = null;
+      setAdaptingPlan(false);
+    }
+  };
+
+  const handleApplyPlanFromReport = async () => {
+    if (!planPreview || !activeConv) return;
+    setApplyingPlan(true);
+    setPlanError(null);
+    try {
+      const summary =
+        planNote.trim() ||
+        `From ${activeConv.model_requested} (${activeConv.mode}) report on ${activeConv.created_at.slice(0, 10)}`;
+      const res = await api.applyProgramAdaptation({
+        proposed_weeks: planPreview.proposed_weeks,
+        summary,
+        model_used: planPreview.model_used,
+      });
+      setPlanPreview(null);
+      setPlanResult(
+        `Updated My Program (${res.weeks_updated} week(s), ${res.sessions_updated} sessions updated).`
+      );
+      api
+        .getProgram()
+        .then((p) => saveOfflineProgram(p.weeks))
+        .catch(() => {});
+      onProgramUpdated?.();
+    } catch (e) {
+      setPlanError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setApplyingPlan(false);
+    }
+  };
+
+  const handleUndoPlanUpdate = async () => {
+    setPlanError(null);
+    try {
+      const res = await api.undoProgramAdaptation();
+      if (res.restored) {
+        setPlanResult(`Restored previous program snapshot (${res.summary}).`);
+        api
+          .getProgram()
+          .then((p) => saveOfflineProgram(p.weeks))
+          .catch(() => {});
+        onProgramUpdated?.();
+      } else {
+        setPlanResult(res.message || 'Nothing to undo.');
+      }
+    } catch (e) {
+      setPlanError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleRunCoach = async () => {
@@ -457,8 +617,8 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
         )}
 
         {activeConv && !loading && (
-          <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
-            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <Brain className="h-4 w-4 text-emerald-400" />
                 <span className="text-sm font-semibold text-white">{activeConv.model_requested}</span>
@@ -481,6 +641,139 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
                 </button>
               </div>
             </div>
+
+            {/* Turn This Analysis into an Updated Plan */}
+            <div className="rounded-xl border border-emerald-500/25 bg-slate-950/60 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Turn This Analysis into an Updated Plan
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Converts the recommendations in this report into structured weekly sessions so you can review the changes and apply them to My Program.
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(status?.models || []).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setPlanModel(m.id)}
+                    className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      planModel === m.id
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                        : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <span>{m.label}</span>
+                    {m.id === 'neon' && (
+                      <span className="rounded bg-cyan-500/20 px-1 py-0.2 text-[9px] font-bold text-cyan-200">
+                        Fast
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={planNote}
+                  onChange={(e) => setPlanNote(e.target.value)}
+                  placeholder="Optional tweak before building the plan (e.g. 'Keep Thursday on Top Rope')..."
+                  className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500 focus:outline-none"
+                />
+                <div className="flex items-center gap-2">
+                  {adaptingPlan && (
+                    <button
+                      type="button"
+                      onClick={() => planAbortRef.current?.abort()}
+                      className="flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-300 hover:bg-rose-500/20"
+                    >
+                      <Square className="h-3 w-3" />
+                      Cancel
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleGeneratePlanFromReport}
+                    disabled={adaptingPlan}
+                    className="flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                  >
+                    {adaptingPlan ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {adaptingPlan
+                      ? `Building Plan (${Math.max(planElapsedTick, Math.floor(planProgress?.elapsed_sec || 0))}s)...`
+                      : 'Generate Plan Update'}
+                  </button>
+                </div>
+              </div>
+
+              {adaptingPlan && planProgress && (
+                <div className="rounded-lg border border-emerald-500/30 bg-slate-900/80 p-2.5 text-[11px] text-slate-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-emerald-300">{planProgress.message}</span>
+                    <span className="font-mono text-slate-400">
+                      {Math.max(planElapsedTick, Math.floor(planProgress.elapsed_sec))}s
+                      {planProgress.chars_received > 0
+                        ? ` · ${planProgress.chars_received.toLocaleString()} chars`
+                        : ''}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {planError && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-300">
+                  {planError}
+                </div>
+              )}
+
+              {planResult && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-2.5 text-xs text-emerald-200">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                    <span>{planResult}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleUndoPlanUpdate}
+                      className="flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Undo
+                    </button>
+                    {onGoToProgram && (
+                      <button
+                        type="button"
+                        onClick={onGoToProgram}
+                        className="flex items-center gap-1 rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                      >
+                        Open My Program
+                        <ArrowRight className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {planPreview && (
+                <AdaptationPreviewCard
+                  preview={planPreview}
+                  applying={applyingPlan}
+                  onApply={handleApplyPlanFromReport}
+                  onDiscard={() => setPlanPreview(null)}
+                />
+              )}
+            </div>
+
             <MarkdownContent content={activeConv.response_markdown} className="text-sm" />
           </div>
         )}

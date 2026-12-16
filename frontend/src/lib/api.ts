@@ -184,7 +184,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  adaptProgram: (payload: { model: string; note: string; use_rule_fallback?: boolean }) =>
+  adaptProgram: (payload: {
+    model: string;
+    note: string;
+    conversation_id?: number | null;
+    report_markdown?: string;
+    use_rule_fallback?: boolean;
+  }) =>
     requestJson<AdaptPreview>('/api/program/adapt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -192,7 +198,13 @@ export const api = {
     }),
 
   adaptProgramStream: (
-    payload: { model: string; note: string; use_rule_fallback?: boolean },
+    payload: {
+      model: string;
+      note: string;
+      conversation_id?: number | null;
+      report_markdown?: string;
+      use_rule_fallback?: boolean;
+    },
     onProgress: (ev: SseProgressEvent) => void,
     signal?: AbortSignal
   ) =>

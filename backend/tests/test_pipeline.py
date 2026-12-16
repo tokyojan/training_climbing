@@ -440,6 +440,62 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         undone = undo_last_program_revision(conn)
         assert undone["restored"] is True
 
+        # 8b. Verify turning a saved AI Coach report into a Program Adaptation without duplicating sessions
+        before_session_count = conn.execute("SELECT COUNT(*) FROM program_sessions").fetchone()[0]
+        cur_conv = conn.execute(
+            """
+            INSERT INTO coach_conversations (
+                created_at, model_requested, model_resolved, mode, prompt_question,
+                context_snapshot, response_markdown, duration_sec
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "2026-12-16T15:00:00Z",
+                "Gemini 4 Carbon (High)",
+                "gemini-4-carbon-high",
+                "weekly_review",
+                "Weekly review",
+                "",
+                "Keep Tuesday Endurance ARC with 2x4 pickups at 24.5kg and run Thursday as 2 sets of Double Laps on Mixed Lead + TR.",
+                12.5,
+            ),
+        )
+        conv_id = int(cur_conv.lastrowid)
+        report_preview = asyncio.run(
+            propose_program_adaptation(
+                conn,
+                model_key="neon",
+                athlete_note="",
+                conversation_id=conv_id,
+                use_rule_fallback=True,
+            )
+        )
+        assert report_preview["source_conversation_id"] == conv_id
+        assert "Converted from AI Coach Report" in report_preview["insights_markdown"]
+        assert report_preview["proposed_weeks"]
+        first_sessions = report_preview["proposed_weeks"][0]["sessions"]
+        assert any(s.get("change_type") == "updated" for s in first_sessions)
+        assert any(s.get("drill_type") == "double_laps" for s in first_sessions)
+
+        existing_ids = {
+            r["id"] for r in conn.execute("SELECT id FROM program_sessions").fetchall()
+        }
+        for pw in report_preview["proposed_weeks"]:
+            for s in pw["sessions"]:
+                assert s["id"] in existing_ids
+
+        applied_from_report = apply_program_adaptation(
+            conn,
+            report_preview["proposed_weeks"],
+            "From saved coach report",
+            report_preview["model_used"],
+        )
+        assert applied_from_report["weeks_updated"] >= 1
+        after_session_count = conn.execute("SELECT COUNT(*) FROM program_sessions").fetchone()[0]
+        assert after_session_count == before_session_count
+        undone_report = undo_last_program_revision(conn)
+        assert undone_report["restored"] is True
+
 
 def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
     assert find_agy_binary() is not None, "Expected installed agy binary to be found"
@@ -480,6 +536,20 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         assert r_stream.status_code == 200
         assert "text/event-stream" in r_stream.headers.get("content-type", "")
         assert "data:" in r_stream.text
+
+        # Verify SSE streaming endpoint also accepts report_markdown directly
+        r_stream_report = client.post(
+            "/api/program/adapt/stream",
+            json={
+                "model": "neon",
+                "note": "",
+                "report_markdown": "Switch Thursday to 2 sets Double Laps and hold pickups at 24.0kg.",
+                "use_rule_fallback": True,
+            },
+        )
+        assert r_stream_report.status_code == 200
+        assert "text/event-stream" in r_stream_report.headers.get("content-type", "")
+        assert "Converted from AI Coach Report" in r_stream_report.text
 
         r_bundle = client.get("/api/sync/bundle")
         assert r_bundle.status_code == 200

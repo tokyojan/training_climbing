@@ -235,7 +235,13 @@ export const App: React.FC = () => {
                 onOpenSync={() => setSyncOpen(true)}
               />
             )}
-            {tab === 'coach' && <CoachView onOpenSync={() => setSyncOpen(true)} />}
+            {tab === 'coach' && (
+              <CoachView
+                onOpenSync={() => setSyncOpen(true)}
+                onGoToProgram={() => setTab('program')}
+                onProgramUpdated={() => void refreshAll(true)}
+              />
+            )}
             {tab === 'finger' && <FingerView sessions={fingerSessions} />}
             {tab === 'climbing' && climbingData && (
               <ClimbingView
