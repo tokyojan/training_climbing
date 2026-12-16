@@ -26,7 +26,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onGoToProgram,
   onOpenSync,
 }) => {
-  const { kpis, alerts, watch_reminder, health, weekly, today_suggestion, recent_climbing, recent_finger } = data;
+  const { kpis, alerts, watch_reminder, health, recovery_insights, weekly, today_suggestion, recent_climbing, recent_finger } = data;
   const latestHealth = health.latest;
   const baselines = health.baselines;
 
@@ -64,19 +64,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Watch Sleep Score ({health.latest_date || 'N/A'})
+              Watch Sleep &amp; Recovery ({health.latest_date || 'N/A'})
             </span>
             <Moon className="h-4 w-4 text-sky-400" />
           </div>
-          <div className="mt-2 flex items-baseline gap-2">
+          <div className="mt-2 flex flex-wrap items-baseline gap-2">
             <span className="text-3xl font-bold text-white">
               {latestHealth?.sleep_score ?? '—'}
             </span>
             <span className="text-xs text-slate-400">/ 100</span>
+            {latestHealth?.sleep_total_min ? (
+              <span className="font-mono text-xs text-sky-300">
+                ({(latestHealth.sleep_total_min / 60).toFixed(1)}h)
+              </span>
+            ) : null}
           </div>
-          <div className="mt-2 text-xs text-slate-400">
-            60d Sleep Avg: <span className="text-slate-200">{baselines.sleep_score_60d_avg ?? '—'}/100</span> ·{' '}
-            {latestHealth?.sleep_total_min ? `${(latestHealth.sleep_total_min / 60).toFixed(1)}h` : '—'}
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
+            {recovery_insights?.has_data ? (
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                  recovery_insights.verdict_level === 'red'
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : recovery_insights.verdict_level === 'amber'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-emerald-500/20 text-emerald-300'
+                }`}
+              >
+                {recovery_insights.verdict_badge}
+              </span>
+            ) : null}
+            <span>
+              Deep{' '}
+              <span className="text-indigo-300">
+                {latestHealth?.sleep_deep_min !== null && latestHealth?.sleep_deep_min !== undefined
+                  ? `${Math.round(latestHealth.sleep_deep_min)}m`
+                  : '—'}
+              </span>{' '}
+              · HRV{' '}
+              <span className="text-slate-200">
+                {latestHealth?.hrv_effective_ms !== null && latestHealth?.hrv_effective_ms !== undefined
+                  ? `${latestHealth.hrv_effective_ms.toFixed(1)}ms`
+                  : '—'}
+              </span>
+            </span>
           </div>
         </div>
 
@@ -182,11 +212,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* Bevel-style Multi-Timeframe Overnight HRV / Resting HR / Sleep Score */}
+      {/* Re-engineered Recovery & Sleep Intelligence View */}
       <BevelTrendsPanel
         series={health.series}
         baselines={baselines}
         latestDate={health.latest_date}
+        recoveryInsights={recovery_insights}
       />
 
       {/* Next Suggested Session + Dynamic Program Callout */}

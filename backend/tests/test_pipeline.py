@@ -432,6 +432,82 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         rem_after = compute_watch_sync_reminder(conn)
         assert rem_after["workouts_missing_watch"] == 0
 
+        # 7c. Verify sleep stage baselines & recovery diagnostics (Deep drop + local forearm mismatch)
+        from app.analytics import compute_recovery_insights
+
+        h_series_full = compute_health_readiness_series(conn, limit=None)
+        assert h_series_full["baselines"]["deep_60d_avg_min"] > 0
+        assert h_series_full["baselines"]["rem_60d_avg_min"] > 0
+
+        upsert_daily_health(
+            conn,
+            [
+                {
+                    "date": "2026-12-23",
+                    "sleep_total_min": 465.0,
+                    "sleep_deep_min": 32.0,
+                    "sleep_rem_min": 148.0,
+                    "sleep_core_min": 285.0,
+                    "sleep_awake_min": 0.0,
+                    "sleep_score": None,
+                    "sleep_source": "Apple Watch",
+                    "bedtime_local": "23:15",
+                    "wake_local": "07:00",
+                    "timezone": "+0100",
+                    "hrv_ms": 48.0,
+                    "hrv_overnight_ms": 48.0,
+                    "rhr_bpm": 66.0,
+                    "resp_rate": 17.0,
+                    "body_mass_kg": 70.0,
+                    "body_fat_pct": None,
+                    "lean_mass_kg": None,
+                }
+            ],
+        )
+        blowout_payload = {
+            "schema": "climblog-pwa-v3",
+            "entries": [
+                {
+                    "id": "v5-pe-blowout",
+                    "type": "climbing",
+                    "date": "2026-12-23",
+                    "session_type": "Power Endurance",
+                    "drill_type": "double_laps",
+                    "rope_mode": "Top Rope",
+                    "rpe": 10,
+                    "peak_pump": 10,
+                    "feeling_strong": 2,
+                    "sleep_ok": True,
+                    "notes": "High pump session on same day as halved Deep sleep",
+                }
+            ],
+        }
+        _, blowout_c = parse_pwa_payload(blowout_payload)
+        upsert_climbing_sessions(conn, blowout_c)
+
+        h_diag = compute_health_readiness_series(conn, limit=None)
+        cl_diag = compute_climbing_with_watch(conn)
+        f_diag = enrich_finger_sessions(conn)
+        rec_insights = compute_recovery_insights(h_diag, cl_diag, f_diag)
+        assert rec_insights["has_data"] is True
+        assert [s["id"] for s in rec_insights["signals"]] == [
+            "deep_sleep",
+            "rem_duration",
+            "hrv_trend",
+            "rhr_resp",
+            "circadian_consistency",
+            "forearm_hr_efficiency",
+        ]
+        deep_sig = next(s for s in rec_insights["signals"] if s["id"] == "deep_sleep")
+        assert deep_sig["status"] in ("alert", "caution")
+        assert rec_insights["mismatch_alert"] is not None
+        assert rec_insights["local"]["score"] < 70
+        assert len(rec_insights["recent_nights"]) >= 2
+        latest_night = rec_insights["recent_nights"][0]
+        assert latest_night["date"] == "2026-12-23"
+        assert latest_night["deep_pct"] is not None
+        assert latest_night["workout"] is not None and latest_night["workout"]["peak_pump"] == 10.0
+
         # 8. Verify Program Adaptation preview -> apply -> undo
         preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
         assert preview["proposed_weeks"]
@@ -526,7 +602,15 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
 
         r_dash = client.get("/api/dashboard")
         assert r_dash.status_code == 200
-        assert "watch_reminder" in r_dash.json()
+        dash_json = r_dash.json()
+        assert "watch_reminder" in dash_json
+        assert "recovery_insights" in dash_json
+        ri = dash_json["recovery_insights"]
+        assert ri["has_data"] is True
+        assert len(ri["signals"]) == 6
+        assert len(ri["recent_nights"]) >= 7
+        assert "deep_60d_avg_min" in dash_json["health"]["baselines"]
+        assert "rem_60d_avg_min" in dash_json["health"]["baselines"]
 
         # Verify SSE streaming endpoint emits valid data frames (using rule fallback when sandboxed)
         r_stream = client.post(

@@ -58,6 +58,20 @@ def _bedtime_minutes(hhmm: str | None) -> float | None:
         return None
 
 
+def _circular_clock_diff_min(hhmm_a: str | None, hhmm_b: str | None) -> float | None:
+    """Return shortest distance in minutes around a 24h clock between two HH:MM strings."""
+    if not hhmm_a or not hhmm_b or ":" not in hhmm_a or ":" not in hhmm_b:
+        return None
+    try:
+        ha, ma = map(int, hhmm_a.split(":")[:2])
+        hb, mb = map(int, hhmm_b.split(":")[:2])
+        a = (ha * 60 + ma) % 1440
+        b = (hb * 60 + mb) % 1440
+        return float(min((a - b) % 1440, (b - a) % 1440))
+    except ValueError:
+        return None
+
+
 def compute_sleep_score(
     row: dict[str, Any],
     recent_bedtimes: list[float],
@@ -208,6 +222,7 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
         rhr_hist60 = [r["rhr_bpm"] for r in window60 if r["rhr_bpm"] is not None]
         resp_hist28 = [r["resp_rate"] for r in window28 if r["resp_rate"] is not None]
         sleep_hist7 = [r["sleep_total_min"] for r in window7 if r["sleep_total_min"] is not None]
+        deep_hist60 = [r["sleep_deep_min"] for r in window60 if r["sleep_deep_min"] is not None]
 
         hrv_m = _mean(hrv_hist60)
         hrv_sd = _stdev(hrv_hist60) or 8.0
@@ -215,6 +230,8 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
         rhr_sd = _stdev(rhr_hist60) or 3.0
         resp_m = _mean(resp_hist28)
         resp_sd = _stdev(resp_hist28) or 0.8
+        deep_m = _mean(deep_hist60)
+        deep_sd = _stdev(deep_hist60) or 15.0
 
         score_parts: list[tuple[float, float]] = []
         if sleep_score is not None:
@@ -249,6 +266,9 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
         out["rhr_60d_low"] = round(rhr_m - 0.75 * rhr_sd, 1) if rhr_m is not None else None
         out["rhr_60d_high"] = round(rhr_m + 0.75 * rhr_sd, 1) if rhr_m is not None else None
         out["sleep_7d_avg_min"] = round(_mean(sleep_hist7), 1) if sleep_hist7 else None
+        out["deep_60d_avg"] = round(deep_m, 1) if deep_m is not None else None
+        out["deep_60d_low"] = round(max(15.0, deep_m - 0.75 * deep_sd), 1) if deep_m is not None else None
+        out["deep_60d_high"] = round(deep_m + 0.75 * deep_sd, 1) if deep_m is not None else None
         out["readiness_score"] = readiness
         series.append(out)
 
@@ -263,16 +283,41 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
     hrv60_vals = [x["hrv_effective_ms"] for x in tail60 if x["hrv_effective_ms"] is not None]
     rhr60_vals = [x["rhr_bpm"] for x in tail60 if x["rhr_bpm"] is not None]
     slp60_scores = [x["sleep_score"] for x in tail60 if x["sleep_score"] is not None]
+    slp60_mins = [x["sleep_total_min"] for x in tail60 if x["sleep_total_min"] is not None]
+    deep60_mins = [x["sleep_deep_min"] for x in tail60 if x["sleep_deep_min"] is not None]
+    deep7_mins = [x["sleep_deep_min"] for x in tail7 if x["sleep_deep_min"] is not None]
+    rem60_mins = [x["sleep_rem_min"] for x in tail60 if x["sleep_rem_min"] is not None]
+    rem7_mins = [x["sleep_rem_min"] for x in tail7 if x["sleep_rem_min"] is not None]
+    core60_mins = [x["sleep_core_min"] for x in tail60 if x["sleep_core_min"] is not None]
+    awake60_mins = [x["sleep_awake_min"] for x in tail60 if x["sleep_awake_min"] is not None]
+    resp60_vals = [x["resp_rate"] for x in tail60 if x["resp_rate"] is not None]
 
     hrv60_m = _mean(hrv60_vals) or 0.0
     hrv60_sd = _stdev(hrv60_vals) or 8.0
     rhr60_m = _mean(rhr60_vals) or 0.0
     rhr60_sd = _stdev(rhr60_vals) or 3.0
+    deep60_m = _mean(deep60_mins) or 0.0
+    deep60_sd = _stdev(deep60_mins) or 15.0
+    rem60_m = _mean(rem60_mins) or 0.0
+    rem60_sd = _stdev(rem60_mins) or 20.0
+    resp60_m = _mean(resp60_vals) or 0.0
+    resp60_sd = _stdev(resp60_vals) or 0.8
 
     baselines = {
         "sleep_28d_avg_min": round(_mean([x["sleep_total_min"] for x in tail60[-28:] if x["sleep_total_min"] is not None]) or 0, 1),
+        "sleep_60d_avg_min": round(_mean(slp60_mins) or 0, 1),
         "sleep_7d_avg_min": round(_mean([x["sleep_total_min"] for x in tail7 if x["sleep_total_min"] is not None]) or 0, 1),
         "sleep_score_60d_avg": round(_mean(slp60_scores) or 0, 0),
+        "deep_60d_avg_min": round(deep60_m, 1),
+        "deep_60d_low_min": round(max(15.0, deep60_m - 0.75 * deep60_sd), 1),
+        "deep_60d_high_min": round(deep60_m + 0.75 * deep60_sd, 1),
+        "deep_7d_avg_min": round(_mean(deep7_mins) or 0, 1),
+        "rem_60d_avg_min": round(rem60_m, 1),
+        "rem_60d_low_min": round(max(30.0, rem60_m - 0.75 * rem60_sd), 1),
+        "rem_60d_high_min": round(rem60_m + 0.75 * rem60_sd, 1),
+        "rem_7d_avg_min": round(_mean(rem7_mins) or 0, 1),
+        "core_60d_avg_min": round(_mean(core60_mins) or 0, 1),
+        "awake_60d_avg_min": round(_mean(awake60_mins) or 0, 1),
         "hrv_28d_avg_ms": round(_mean([x["hrv_effective_ms"] for x in tail60[-28:] if x["hrv_effective_ms"] is not None]) or 0, 1),
         "hrv_60d_avg_ms": round(hrv60_m, 1),
         "hrv_60d_low_ms": round(hrv60_m - 0.75 * hrv60_sd, 1),
@@ -284,6 +329,8 @@ def compute_health_readiness_series(conn: sqlite3.Connection, limit: int | None 
         "rhr_60d_high_bpm": round(rhr60_m + 0.75 * rhr60_sd, 1),
         "rhr_7d_avg_bpm": round(_mean([x["rhr_bpm"] for x in tail7 if x["rhr_bpm"] is not None]) or 0, 1),
         "resp_28d_avg": round(_mean([x["resp_rate"] for x in tail60[-28:] if x["resp_rate"] is not None]) or 0, 2),
+        "resp_60d_avg": round(resp60_m, 2),
+        "resp_60d_high": round(resp60_m + resp60_sd, 2),
         "latest_body_mass_kg": next(
             (x["body_mass_kg"] for x in reversed(series) if x["body_mass_kg"] is not None),
             None,
@@ -682,6 +729,727 @@ def compute_weekly_summary_and_plan(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _dedupe_workouts_by_date(
+    climbing_sessions: list[dict[str, Any]],
+    finger_sessions: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Collapse same-day partial/structured climbing & finger rows into one summary per date."""
+    grouped_climb: dict[str, list[dict[str, Any]]] = {}
+    for s in climbing_sessions:
+        grouped_climb.setdefault(s["date"], []).append(s)
+
+    grouped_finger: dict[str, list[dict[str, Any]]] = {}
+    for f in finger_sessions:
+        if f.get("protocol_type") != "rest_skip":
+            grouped_finger.setdefault(f["date"], []).append(f)
+
+    by_date: dict[str, dict[str, Any]] = {}
+    all_dates = sorted(set(grouped_climb.keys()) | set(grouped_finger.keys()))
+    for d in all_dates:
+        c_rows = grouped_climb.get(d, [])
+        f_rows = grouped_finger.get(d, [])
+
+        session_type = next((r.get("session_type") for r in reversed(c_rows) if r.get("session_type")), None)
+        drill_type = next((r.get("drill_type") for r in reversed(c_rows) if r.get("drill_type")), None)
+        rope_mode = next((r.get("rope_mode") for r in reversed(c_rows) if r.get("rope_mode")), None)
+        rpes = [float(r["rpe"]) for r in c_rows if r.get("rpe") is not None]
+        pumps = [float(r["peak_pump"]) for r in c_rows if r.get("peak_pump") is not None]
+        c_feels = [int(r["feeling_strong"]) for r in c_rows if r.get("feeling_strong") is not None]
+        f_feels = [int(r["feeling_strong"]) for r in f_rows if r.get("feeling_strong") is not None]
+        hr_avgs = [float(r["watch_hr_avg"]) for r in c_rows if r.get("watch_hr_avg") is not None]
+        hr_drifts = [float(r["watch_hr_drift"]) for r in c_rows if r.get("watch_hr_drift") is not None]
+        sleep_oks = [r["sleep_ok"] for r in c_rows + f_rows if r.get("sleep_ok") is not None]
+
+        finger_summary = None
+        if f_rows:
+            f0 = f_rows[-1]
+            if f0.get("weight_kg") is not None:
+                sr = f"{f0.get('sets') or '-'}x{f0.get('reps') or '-'}"
+                finger_summary = f"{f0['protocol_type'].replace('_', ' ')} {sr} @ {f0['weight_kg']}kg"
+            else:
+                finger_summary = f0["protocol_type"].replace("_", " ")
+
+        all_feels = c_feels + f_feels
+        by_date[d] = {
+            "date": d,
+            "session_type": session_type,
+            "drill_type": drill_type,
+            "rope_mode": rope_mode,
+            "feeling_strong": min(all_feels) if all_feels else None,
+            "sleep_ok": sleep_oks[-1] if sleep_oks else None,
+            "rpe": max(rpes) if rpes else None,
+            "peak_pump": max(pumps) if pumps else None,
+            "watch_hr_avg": hr_avgs[-1] if hr_avgs else None,
+            "watch_hr_drift": hr_drifts[-1] if hr_drifts else None,
+            "finger_summary": finger_summary,
+            "finger_rows": f_rows,
+        }
+    return by_date
+
+
+def compute_recovery_insights(
+    health: dict[str, Any],
+    climbing_data: dict[str, Any],
+    finger_sessions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Synthesize sleep architecture, 60d autonomic baselines, and local forearm fatigue into specific readiness guidance."""
+    series = health.get("series") or []
+    baselines = health.get("baselines") or {}
+    watch_days = [
+        s
+        for s in series
+        if s.get("sleep_total_min") is not None or s.get("hrv_effective_ms") is not None
+    ]
+    if not watch_days:
+        return {
+            "has_data": False,
+            "latest_date": None,
+            "verdict_level": "amber",
+            "verdict_badge": "No Watch Data",
+            "headline": "Import Apple Health export to unlock Sleep & Recovery Diagnostics.",
+            "summary": "Drop export.zip into Sync / Inbox to analyze sleep stages, HRV/RHR 60-day bands, and climbing readiness.",
+            "mismatch_alert": None,
+            "systemic": {"score": 0, "status": "Unknown", "detail": "No Watch telemetry available."},
+            "local": {"score": 0, "status": "Unknown", "detail": "No recent workout strain analyzed."},
+            "signals": [],
+            "recent_nights": [],
+        }
+
+    workouts_by_date = _dedupe_workouts_by_date(
+        climbing_data.get("sessions") or [], finger_sessions or []
+    )
+    latest = watch_days[-1]
+    prev1 = watch_days[-2] if len(watch_days) >= 2 else None
+    last7 = watch_days[-7:]
+    last10 = watch_days[-10:]
+    last14 = watch_days[-14:]
+
+    latest_date = latest["date"]
+    anchor_d = max(
+        [date.fromisoformat(latest_date)]
+        + [date.fromisoformat(d) for d in workouts_by_date.keys()]
+    )
+
+    # 1. Deep sleep analysis
+    deep_vals_with_dates = [
+        (r["date"], float(r["sleep_deep_min"]))
+        for r in watch_days
+        if r.get("sleep_deep_min") is not None
+    ]
+    latest_deep = latest.get("sleep_deep_min")
+    total_min = latest.get("sleep_total_min") or 0.0
+    deep_pct = round((latest_deep / total_min) * 100.0, 1) if latest_deep is not None and total_min > 0 else None
+    deep_avg60 = baselines.get("deep_60d_avg_min") or 55.0
+    deep_low60 = baselines.get("deep_60d_low_min") or 40.0
+    deep_high60 = baselines.get("deep_60d_high_min") or 75.0
+    deep_7d = baselines.get("deep_7d_avg_min")
+    prev_deep = prev1.get("sleep_deep_min") if prev1 else None
+    deep_3d_max = max((v for _, v in deep_vals_with_dates[-3:]), default=None)
+
+    deep_pct_vs_prev = (
+        round(((latest_deep - prev_deep) / prev_deep) * 100.0, 0)
+        if latest_deep is not None and prev_deep and prev_deep > 0
+        else None
+    )
+    deep_pct_vs_avg = (
+        round(((latest_deep - deep_avg60) / deep_avg60) * 100.0, 0)
+        if latest_deep is not None and deep_avg60 > 0
+        else None
+    )
+
+    if latest_deep is None:
+        deep_status = "caution"
+        deep_value = "—"
+        deep_delta = "No stage data"
+        deep_detail = "Latest sleep record has no Watch sleep stage breakdown (Deep/REM)."
+    else:
+        deep_value = f"{latest_deep:.0f} min"
+        parts = []
+        if deep_pct is not None:
+            parts.append(f"{deep_pct}% of sleep")
+        if deep_pct_vs_prev is not None:
+            sign = "+" if deep_pct_vs_prev > 0 else ""
+            parts.append(f"{sign}{deep_pct_vs_prev:.0f}% vs prior night")
+        deep_delta = " · ".join(parts) if parts else "vs 60d norm"
+
+        sharp_drop = (deep_pct_vs_prev is not None and deep_pct_vs_prev <= -40) or (
+            deep_3d_max is not None and deep_3d_max > 0 and latest_deep <= 0.55 * deep_3d_max
+        )
+        if latest_deep < deep_low60 or (sharp_drop and latest_deep < deep_avg60):
+            deep_status = "alert"
+            drop_note = (
+                f" (dropped from {prev_deep:.0f}m on {prev1['date']}"
+                + (
+                    f" and {deep_vals_with_dates[-3][1]:.0f}m on {deep_vals_with_dates[-3][0]})"
+                    if len(deep_vals_with_dates) >= 3
+                    else ")"
+                )
+                if prev_deep and prev1
+                else ""
+            )
+            deep_detail = (
+                f"Physical tissue repair stage is suppressed vs your 60d norm ({deep_low60:.0f}–{deep_high60:.0f}m){drop_note}."
+            )
+        elif latest_deep < 0.85 * deep_avg60:
+            deep_status = "caution"
+            deep_detail = (
+                f"Slightly below your 60d average ({deep_avg60:.0f}m; 7d avg {deep_7d:.0f}m). Prioritize calm early wind-down."
+                if deep_7d
+                else f"Slightly below your 60d average ({deep_avg60:.0f}m)."
+            )
+        else:
+            deep_status = "good"
+            deep_detail = (
+                f"Solid restorative Deep sleep inside/above your 60d range ({deep_low60:.0f}–{deep_high60:.0f}m); 7d avg {deep_7d:.0f}m."
+                if deep_7d
+                else f"Solid restorative Deep sleep vs 60d norm ({deep_low60:.0f}–{deep_high60:.0f}m)."
+            )
+
+    # 2. Duration, REM & Sleep Score
+    latest_score = latest.get("sleep_score")
+    latest_hrs = round(total_min / 60.0, 2) if total_min else None
+    latest_rem = latest.get("sleep_rem_min")
+    rem_pct = round((latest_rem / total_min) * 100.0, 1) if latest_rem is not None and total_min > 0 else None
+    latest_awake = latest.get("sleep_awake_min")
+    sleep_60d_avg_min = baselines.get("sleep_60d_avg_min") or baselines.get("sleep_28d_avg_min") or 420.0
+    sleep_7d_avg_min = baselines.get("sleep_7d_avg_min")
+    rem_avg60 = baselines.get("rem_60d_avg_min") or 110.0
+
+    last3_sleep = [r["sleep_total_min"] for r in watch_days[-3:] if r.get("sleep_total_min") is not None]
+    balance_3d_min = sum(m - sleep_60d_avg_min for m in last3_sleep) if last3_sleep else 0.0
+    trough_nights_7d = [r for r in last7 if r.get("sleep_total_min") is not None and r["sleep_total_min"] < 270]
+
+    rem_status = "good"
+    if latest_hrs is None or latest_hrs < 5.5 or (latest_score is not None and latest_score < 65):
+        rem_status = "alert"
+    elif (latest_hrs < 6.5) or (latest_rem is not None and latest_rem < 0.75 * rem_avg60) or trough_nights_7d:
+        rem_status = "caution"
+
+    rem_value = (
+        f"{latest_hrs:.1f}h · {int(latest_score)}/100"
+        if latest_hrs is not None and latest_score is not None
+        else (f"{latest_hrs:.1f}h" if latest_hrs is not None else "—")
+    )
+    rem_delta_parts = []
+    if latest_rem is not None:
+        rem_delta_parts.append(f"REM {latest_rem:.0f}m" + (f" ({rem_pct:.0f}%)" if rem_pct else ""))
+    if latest_awake is not None:
+        rem_delta_parts.append(f"Awake {latest_awake:.0f}m")
+    rem_delta = " · ".join(rem_delta_parts) if rem_delta_parts else "No REM data"
+    bal_sign = "+" if balance_3d_min >= 0 else ""
+    trough_txt = (
+        f" Note: {len(trough_nights_7d)} severe <4.5h night in past 7d ({trough_nights_7d[0]['date']})."
+        if trough_nights_7d
+        else ""
+    )
+    rem_detail = (
+        f"7d sleep avg {(sleep_7d_avg_min / 60.0):.1f}h vs 60d {(sleep_60d_avg_min / 60.0):.1f}h; "
+        f"3-night sleep balance {bal_sign}{(balance_3d_min / 60.0):.1f}h.{trough_txt}"
+        if sleep_7d_avg_min
+        else f"60d sleep avg {(sleep_60d_avg_min / 60.0):.1f}h.{trough_txt}"
+    )
+
+    # 3. HRV level + consecutive drop streak
+    hrv_series = [
+        (r["date"], float(r["hrv_effective_ms"]))
+        for r in watch_days
+        if r.get("hrv_effective_ms") is not None
+    ]
+    latest_hrv = hrv_series[-1][1] if hrv_series else None
+    hrv_avg60 = baselines.get("hrv_60d_avg_ms") or 45.0
+    hrv_low60 = baselines.get("hrv_60d_low_ms") or 35.0
+    hrv_high60 = baselines.get("hrv_60d_high_ms") or 55.0
+
+    hrv_drop_streak = 0
+    for i in range(len(hrv_series) - 1, 0, -1):
+        if hrv_series[i][1] < hrv_series[i - 1][1] - 0.3:
+            hrv_drop_streak += 1
+        else:
+            break
+
+    hrv_rise_streak = 0
+    for i in range(len(hrv_series) - 1, 0, -1):
+        if hrv_series[i][1] > hrv_series[i - 1][1] + 0.3:
+            hrv_rise_streak += 1
+        else:
+            break
+
+    streak_len = max(hrv_drop_streak, hrv_rise_streak)
+    seq_vals = [f"{v:.1f}" for _, v in hrv_series[-(streak_len + 1) :]] if streak_len >= 1 else []
+    seq_str = " → ".join(seq_vals)
+
+    if latest_hrv is None:
+        hrv_status = "caution"
+        hrv_value = "—"
+        hrv_delta = "No HRV"
+        hrv_detail = "No overnight HRV readings found."
+    else:
+        hrv_value = f"{latest_hrv:.1f} ms"
+        pct_vs_60 = round(((latest_hrv - hrv_avg60) / hrv_avg60) * 100.0, 0) if hrv_avg60 > 0 else 0.0
+        pct_str = f"{'+' if pct_vs_60 > 0 else ''}{pct_vs_60:.0f}% vs 60d avg"
+        if hrv_drop_streak >= 2:
+            hrv_delta = f"{hrv_drop_streak}d downward trend · {pct_str}"
+        elif hrv_rise_streak >= 2:
+            hrv_delta = f"{hrv_rise_streak}d rebound · {pct_str}"
+        else:
+            hrv_delta = f"Norm {hrv_low60:.1f}–{hrv_high60:.1f} ms · {pct_str}"
+
+        if latest_hrv < hrv_low60:
+            hrv_status = "alert"
+            hrv_detail = f"Below 60d lower floor ({hrv_low60:.1f} ms)" + (f" after sliding {seq_str} ms." if seq_str else ".")
+        elif hrv_drop_streak >= 2:
+            hrv_status = "caution"
+            hrv_detail = (
+                f"Inside 60d band ({hrv_low60:.1f}–{hrv_high60:.1f} ms), but trending down {hrv_drop_streak} straight days ({seq_str} ms)."
+            )
+        elif latest_hrv < hrv_avg60 - 0.4 * max(1.0, (hrv_high60 - hrv_low60)):
+            hrv_status = "caution"
+            hrv_detail = f"Near lower end of 60d normal band ({hrv_low60:.1f}–{hrv_high60:.1f} ms)."
+        else:
+            hrv_status = "good"
+            hrv_detail = (
+                f"Solidly inside 60d band ({hrv_low60:.1f}–{hrv_high60:.1f} ms)"
+                + (f", rebounding ({seq_str} ms)." if hrv_rise_streak >= 2 else ".")
+            )
+
+    # 4. Resting HR & Respiratory rate
+    latest_rhr = latest.get("rhr_bpm")
+    rhr_avg60 = baselines.get("rhr_60d_avg_bpm") or 66.0
+    rhr_low60 = baselines.get("rhr_60d_low_bpm") or 63.0
+    rhr_high60 = baselines.get("rhr_60d_high_bpm") or 70.0
+    latest_resp = latest.get("resp_rate")
+    resp_avg = baselines.get("resp_28d_avg") or baselines.get("resp_60d_avg") or 17.0
+    resp_high = baselines.get("resp_60d_high") or (resp_avg + 0.8)
+
+    if latest_rhr is None and latest_resp is None:
+        rhr_status = "caution"
+        rhr_value = "—"
+        rhr_delta = "No RHR"
+        rhr_detail = "No overnight Resting HR or respiratory readings."
+    else:
+        rhr_diff = round(latest_rhr - rhr_avg60, 1) if latest_rhr is not None else None
+        rhr_value = f"{latest_rhr:.0f} bpm" if latest_rhr is not None else "—"
+        delta_bits = []
+        if rhr_diff is not None:
+            delta_bits.append(f"{'+' if rhr_diff > 0 else ''}{rhr_diff:.1f} bpm vs 60d")
+        if latest_resp is not None:
+            delta_bits.append(f"Resp {latest_resp:.1f}/m")
+        rhr_delta = " · ".join(delta_bits)
+
+        rhr_spiked = latest_rhr is not None and latest_rhr > rhr_high60 + 1.0
+        rhr_warm = latest_rhr is not None and latest_rhr > rhr_high60
+        resp_elev = latest_resp is not None and latest_resp > resp_high + 0.3
+
+        if rhr_spiked or (rhr_warm and resp_elev):
+            rhr_status = "alert"
+            rhr_detail = f"Resting HR elevated above your 60d upper band ({rhr_low60:.1f}–{rhr_high60:.1f} bpm) — sign of incomplete recovery or illness stress."
+        elif rhr_warm or resp_elev:
+            rhr_status = "caution"
+            rhr_detail = f"Slightly above your 60d baseline (RHR norm {rhr_low60:.1f}–{rhr_high60:.1f} bpm, Resp norm {resp_avg:.1f} br/min)."
+        else:
+            rhr_status = "good"
+            rhr_detail = f"Calm autonomic baseline inside 60d RHR band ({rhr_low60:.1f}–{rhr_high60:.1f} bpm) and normal breathing ({resp_avg:.1f} br/min)."
+
+    # 5. Circadian timing & travel / schedule recovery
+    bedtimes_10 = [r.get("bedtime_local") for r in last10 if r.get("bedtime_local")]
+    bedtimes_4 = [r.get("bedtime_local") for r in watch_days[-4:] if r.get("bedtime_local")]
+    max_shift_10 = 0.0
+    for i in range(len(bedtimes_10)):
+        for j in range(i + 1, len(bedtimes_10)):
+            diff = _circular_clock_diff_min(bedtimes_10[i], bedtimes_10[j]) or 0.0
+            if diff > max_shift_10:
+                max_shift_10 = diff
+
+    max_shift_4 = 0.0
+    for i in range(len(bedtimes_4)):
+        for j in range(i + 1, len(bedtimes_4)):
+            diff = _circular_clock_diff_min(bedtimes_4[i], bedtimes_4[j]) or 0.0
+            if diff > max_shift_4:
+                max_shift_4 = diff
+
+    disrupted_10 = [
+        r
+        for r in last10
+        if (r.get("sleep_total_min") is not None and r["sleep_total_min"] < 240)
+        or (r.get("sleep_deep_min") == 0 and r.get("sleep_total_min"))
+    ]
+    latest_bt = latest.get("bedtime_local") or "—"
+    latest_wk = latest.get("wake_local") or "—"
+
+    if max_shift_4 >= 120:
+        circ_status = "caution"
+        circ_value = f"±{round(max_shift_4 / 60.0, 1)}h shift"
+        circ_delta = f"Bed {latest_bt} · Wake {latest_wk}"
+        circ_detail = "Sleep timing shifted over 2h in the last 4 nights, which frequently fragments Deep sleep."
+    elif max_shift_10 >= 150 or disrupted_10:
+        circ_status = "good" if max_shift_4 <= 90 else "caution"
+        circ_value = "Re-anchored" if max_shift_4 <= 90 else f"±{round(max_shift_4 / 60.0, 1)}h"
+        circ_delta = f"Bed {latest_bt} · Wake {latest_wk}"
+        disrupted_note = (
+            f"Recovered from {disrupted_10[-1]['date']} sleep disruption; "
+            if disrupted_10
+            else ""
+        )
+        circ_detail = f"{disrupted_note}Recent 4 nights settled within ±{int(round(max_shift_4))} min ({latest_bt}–{latest_wk})."
+    else:
+        circ_status = "good"
+        circ_value = f"{latest_bt} → {latest_wk}"
+        circ_delta = f"±{int(round(max_shift_4))}m 4d spread"
+        circ_detail = "Consistent sleep-wake window supporting steady circadian recovery."
+
+    # 6. Local Forearm Fatigue & Watch ARC HR Efficiency
+    recent_dates_sorted = sorted(workouts_by_date.keys())
+    recent_7d_cutoff = date.fromordinal(anchor_d.toordinal() - 6).isoformat()
+    rated_sessions = [
+        workouts_by_date[d]
+        for d in recent_dates_sorted[-6:]
+        if workouts_by_date[d].get("feeling_strong") is not None
+    ][-3:]
+    low_feel_count = sum(1 for s in rated_sessions if s["feeling_strong"] <= 2)
+    avg_recent_feel = round(_mean([float(s["feeling_strong"]) for s in rated_sessions]), 1) if rated_sessions else None
+
+    pe_7d_dates = [
+        d
+        for d in recent_dates_sorted
+        if d >= recent_7d_cutoff
+        and (
+            workouts_by_date[d].get("session_type") == "Power Endurance"
+            or workouts_by_date[d].get("drill_type") == "double_laps"
+        )
+    ]
+    heavy_blowout_dates = [
+        d
+        for d in recent_dates_sorted
+        if (workouts_by_date[d].get("rpe") or 0) >= 9
+        or (workouts_by_date[d].get("peak_pump") or 0) >= 9
+    ]
+    last_heavy_date = heavy_blowout_dates[-1] if heavy_blowout_dates else None
+    days_since_heavy = (
+        (anchor_d - date.fromisoformat(last_heavy_date)).days if last_heavy_date else None
+    )
+
+    arc_hr_sessions = [
+        s
+        for s in (climbing_data.get("sessions") or [])
+        if s.get("session_type") == "Endurance" and s.get("watch_hr_avg") is not None
+    ]
+    typical_arc_hr = (
+        round(_mean([float(s["watch_hr_avg"]) for s in arc_hr_sessions[-4:]]), 1)
+        if arc_hr_sessions
+        else None
+    )
+    recent_7d_has_watch_hr = any(
+        workouts_by_date[d].get("watch_hr_avg") is not None
+        for d in recent_dates_sorted
+        if d >= recent_7d_cutoff
+    )
+
+    # Local readiness calculation (0..100)
+    local_score = 86.0
+    if avg_recent_feel is not None:
+        if avg_recent_feel <= 2.0:
+            local_score -= 28.0
+        elif avg_recent_feel <= 2.7:
+            local_score -= 18.0
+        elif avg_recent_feel < 3.5:
+            local_score -= 8.0
+    if days_since_heavy is not None:
+        if days_since_heavy <= 2:
+            local_score -= 22.0
+        elif days_since_heavy == 3:
+            local_score -= 12.0
+        elif days_since_heavy == 4:
+            local_score -= 6.0
+    if len(pe_7d_dates) >= 3:
+        local_score -= 16.0
+    elif len(pe_7d_dates) == 2:
+        local_score -= 8.0
+
+    local_score = int(round(max(15.0, min(100.0, local_score))))
+    if local_score >= 78:
+        local_status_label = "Fresh"
+    elif local_score >= 62:
+        local_status_label = "Normal"
+    elif local_score >= 45:
+        local_status_label = "Fatigued"
+    else:
+        local_status_label = "High Local Fatigue"
+
+    if local_score < 50:
+        forearm_status = "alert"
+    elif local_score < 72:
+        forearm_status = "caution"
+    else:
+        forearm_status = "good"
+
+    forearm_value = f"Strong {avg_recent_feel}/5" if avg_recent_feel is not None else local_status_label
+    forearm_delta_parts = []
+    if len(pe_7d_dates) > 0:
+        forearm_delta_parts.append(f"{len(pe_7d_dates)} PE day(s) in 7d")
+    if days_since_heavy is not None and days_since_heavy <= 5:
+        hs = workouts_by_date[last_heavy_date]
+        forearm_delta_parts.append(
+            f"RPE {hs.get('rpe') or '?'}/Pump {hs.get('peak_pump') or '?'} ({days_since_heavy}d ago)"
+        )
+    elif typical_arc_hr is not None:
+        forearm_delta_parts.append(f"ARC HR ~{typical_arc_hr:.0f} bpm")
+    forearm_delta = " · ".join(forearm_delta_parts) if forearm_delta_parts else "Balanced weekly strain"
+
+    hr_bench_note = (
+        f" Watch ARC HR benchmark ~{typical_arc_hr:.0f} bpm"
+        + ("" if recent_7d_has_watch_hr else " (wear Watch on next session to check HR drift).")
+        if typical_arc_hr is not None
+        else ""
+    )
+    if rated_sessions and low_feel_count >= 2:
+        forearm_detail = (
+            f"Feeling Strong is suppressed ({'/5, '.join(str(s['feeling_strong']) for s in rated_sessions)}/5 across last {len(rated_sessions)} rated sessions); "
+            f"{len(pe_7d_dates)} PE session(s) in 7 days.{hr_bench_note}"
+        )
+    elif days_since_heavy is not None and days_since_heavy <= 2:
+        forearm_detail = f"High forearm strain only {days_since_heavy} day(s) ago ({last_heavy_date}). Keep next climb low-pump.{hr_bench_note}"
+    else:
+        forearm_detail = f"Forearm fatigue looks manageable relative to recent climbing load.{hr_bench_note}"
+
+    # Systemic Watch score
+    base_readiness = float(latest.get("readiness_score") or latest_score or 75.0)
+    sys_score = base_readiness
+    if deep_status == "alert":
+        sys_score -= 12.0
+    elif deep_status == "caution":
+        sys_score -= 5.0
+    if hrv_drop_streak >= 3:
+        sys_score -= 10.0
+    elif hrv_drop_streak == 2:
+        sys_score -= 5.0
+    if trough_nights_7d:
+        sys_score -= 5.0
+    sys_score = int(round(max(20.0, min(100.0, sys_score))))
+
+    if sys_score >= 82:
+        sys_status_label = "Optimal"
+    elif sys_score >= 68:
+        sys_status_label = "Solid"
+    elif sys_score >= 54:
+        sys_status_label = "Dipping"
+    else:
+        sys_status_label = "Strained"
+
+    # Mismatch detection: good overnight score masking forearm fatigue or Deep-sleep drop
+    mismatch_alert = None
+    if latest_score is not None and latest_score >= 85 and local_score <= 55:
+        mismatch_reasons = []
+        if low_feel_count >= 2:
+            mismatch_reasons.append(f"Feeling Strong stuck at ≤2/5 for {low_feel_count} recent sessions")
+        if days_since_heavy is not None and days_since_heavy <= 3:
+            mismatch_reasons.append(f"heavy RPE/Pump blowout {days_since_heavy}d ago ({last_heavy_date})")
+        if len(pe_7d_dates) >= 3:
+            mismatch_reasons.append(f"{len(pe_7d_dates)} Power Endurance sessions stacked in 7 days")
+        if deep_status == "alert" and latest_deep is not None:
+            mismatch_reasons.append(f"Deep sleep dropped to {latest_deep:.0f}m")
+        reason_txt = "; ".join(mismatch_reasons) if mismatch_reasons else "recent forearm overload"
+        mismatch_alert = (
+            f"Overnight Watch Sleep Score looks high ({int(latest_score)}/100 on {latest_date}), "
+            f"but local forearm & physical repair are lagging ({reason_txt}). "
+            "Treat today as a controlled endurance/technique day rather than pushing maximal pump."
+        )
+    elif latest_score is not None and latest_score >= 85 and (deep_status == "alert" or hrv_drop_streak >= 3):
+        mismatch_alert = (
+            f"Headline Sleep Score is {int(latest_score)}/100, yet underlying repair shows strain "
+            f"(Deep {latest_deep:.0f}m" + (f", HRV trending down {hrv_drop_streak}d" if hrv_drop_streak >= 2 else "") + ")."
+        )
+
+    # Verdict
+    if sys_score < 55 or local_score < 45 or (hrv_status == "alert" and deep_status == "alert"):
+        verdict_level = "red"
+        verdict_badge = "Modified / Cap Load"
+        headline = "Local forearm fatigue or suppressed repair — cap climbing pump & volume today."
+    elif mismatch_alert or deep_status == "alert" or hrv_status in ("alert", "caution") or local_score < 68:
+        verdict_level = "amber"
+        verdict_badge = "Mixed Readiness — Modify Intensity"
+        if deep_status == "alert" and hrv_drop_streak >= 2 and local_score < 60:
+            headline = f"Watch Sleep Score is high, but Deep sleep ({latest_deep:.0f}m), {hrv_drop_streak}d HRV slide & forearm fatigue call for caps."
+        elif deep_status == "alert" and latest_deep is not None:
+            headline = f"Total sleep duration is strong, but Deep repair dipped to {latest_deep:.0f}m — favor technique & low pump."
+        else:
+            headline = "Systemic recovery is mostly steady, but subtle strain signals favor controlled load today."
+    else:
+        verdict_level = "green"
+        verdict_badge = "Green Light — Ready for Quality"
+        headline = "Sleep architecture, HRV, RHR, and forearm freshness support quality training today."
+
+    summary_parts = []
+    if latest_hrs is not None and latest_score is not None:
+        deep_bit = f", Deep {latest_deep:.0f}m" if latest_deep is not None else ""
+        rem_bit = f", REM {latest_rem:.0f}m" if latest_rem is not None else ""
+        summary_parts.append(
+            f"On {latest_date}, total sleep was {latest_hrs:.2f}h (Score {int(latest_score)}/100{deep_bit}{rem_bit})"
+        )
+    if latest_hrv is not None and latest_rhr is not None:
+        trend_bit = f" ({hrv_drop_streak}d downward slope)" if hrv_drop_streak >= 2 else ""
+        summary_parts.append(
+            f"HRV is {latest_hrv:.1f} ms{trend_bit} vs {hrv_low60:.1f}–{hrv_high60:.1f} ms norm and RHR is {latest_rhr:.0f} bpm"
+        )
+    if rated_sessions:
+        summary_parts.append(
+            f"Recent Feeling Strong averages {avg_recent_feel}/5 across the last {len(rated_sessions)} rated sessions"
+        )
+    summary = "; ".join(summary_parts) + ("." if summary_parts else "")
+
+    signals = [
+        {
+            "id": "deep_sleep",
+            "title": "Deep Sleep (Tissue Repair)",
+            "status": deep_status,
+            "value": deep_value,
+            "baseline": f"60d: {deep_low60:.0f}–{deep_high60:.0f}m (avg {deep_avg60:.0f}m)",
+            "delta": deep_delta,
+            "detail": deep_detail,
+        },
+        {
+            "id": "rem_duration",
+            "title": "Sleep Duration & REM",
+            "status": rem_status,
+            "value": rem_value,
+            "baseline": f"60d avg: {(sleep_60d_avg_min / 60.0):.1f}h · REM {rem_avg60:.0f}m",
+            "delta": rem_delta,
+            "detail": rem_detail,
+        },
+        {
+            "id": "hrv_trend",
+            "title": "Overnight HRV & Slope",
+            "status": hrv_status,
+            "value": hrv_value,
+            "baseline": f"60d: {hrv_low60:.1f}–{hrv_high60:.1f} ms (avg {hrv_avg60:.1f})",
+            "delta": hrv_delta,
+            "detail": hrv_detail,
+        },
+        {
+            "id": "rhr_resp",
+            "title": "Resting HR & Breathing",
+            "status": rhr_status,
+            "value": rhr_value,
+            "baseline": f"60d: {rhr_low60:.1f}–{rhr_high60:.1f} bpm · Resp {resp_avg:.1f}",
+            "delta": rhr_delta,
+            "detail": rhr_detail,
+        },
+        {
+            "id": "circadian_consistency",
+            "title": "Circadian & Schedule Stability",
+            "status": circ_status,
+            "value": circ_value,
+            "baseline": "Target: <90m bedtime drift",
+            "delta": circ_delta,
+            "detail": circ_detail,
+        },
+        {
+            "id": "forearm_hr_efficiency",
+            "title": "Forearm Strain & Watch HR",
+            "status": forearm_status,
+            "value": forearm_value,
+            "baseline": f"Local Score: {local_score}/100 ({local_status_label})",
+            "delta": forearm_delta,
+            "detail": forearm_detail,
+        },
+    ]
+
+    # Night-by-night table (newest first, up to 14 nights)
+    recent_nights: list[dict[str, Any]] = []
+    start_idx = max(0, len(watch_days) - 14)
+    for idx in range(len(watch_days) - 1, start_idx - 1, -1):
+        row = watch_days[idx]
+        prev_row = watch_days[idx - 1] if idx > 0 else None
+        tot = float(row.get("sleep_total_min") or 0.0)
+        d_min = row.get("sleep_deep_min")
+        r_min = row.get("sleep_rem_min")
+        c_min = row.get("sleep_core_min")
+        a_min = row.get("sleep_awake_min")
+
+        cur_hrv = row.get("hrv_effective_ms")
+        prev_hrv = prev_row.get("hrv_effective_ms") if prev_row else None
+        hrv_delta_prev = (
+            round(float(cur_hrv) - float(prev_hrv), 1)
+            if cur_hrv is not None and prev_hrv is not None
+            else None
+        )
+        if cur_hrv is None:
+            row_hrv_status = "caution"
+        elif float(cur_hrv) < hrv_low60:
+            row_hrv_status = "low"
+        elif hrv_delta_prev is not None and hrv_delta_prev <= -4.0:
+            row_hrv_status = "caution"
+        else:
+            row_hrv_status = "good"
+
+        cur_rhr = row.get("rhr_bpm")
+        if cur_rhr is None:
+            row_rhr_status = "good"
+        elif float(cur_rhr) > rhr_high60:
+            row_rhr_status = "high"
+        else:
+            row_rhr_status = "good"
+
+        w_day = workouts_by_date.get(row["date"])
+        workout_obj = None
+        if w_day:
+            workout_obj = {
+                "session_type": w_day.get("session_type"),
+                "drill_type": w_day.get("drill_type"),
+                "rope_mode": w_day.get("rope_mode"),
+                "feeling_strong": w_day.get("feeling_strong"),
+                "rpe": w_day.get("rpe"),
+                "peak_pump": w_day.get("peak_pump"),
+                "watch_hr_avg": w_day.get("watch_hr_avg"),
+                "finger_summary": w_day.get("finger_summary"),
+            }
+
+        recent_nights.append(
+            {
+                "date": row["date"],
+                "sleep_score": row.get("sleep_score"),
+                "sleep_total_min": row.get("sleep_total_min"),
+                "sleep_deep_min": d_min,
+                "sleep_rem_min": r_min,
+                "sleep_core_min": c_min,
+                "sleep_awake_min": a_min,
+                "deep_pct": round((d_min / tot) * 100.0, 1) if d_min is not None and tot > 0 else None,
+                "rem_pct": round((r_min / tot) * 100.0, 1) if r_min is not None and tot > 0 else None,
+                "core_pct": round((c_min / tot) * 100.0, 1) if c_min is not None and tot > 0 else None,
+                "bedtime_local": row.get("bedtime_local"),
+                "wake_local": row.get("wake_local"),
+                "hrv_ms": cur_hrv,
+                "hrv_delta_prev": hrv_delta_prev,
+                "hrv_status": row_hrv_status,
+                "rhr_bpm": cur_rhr,
+                "rhr_status": row_rhr_status,
+                "resp_rate": row.get("resp_rate"),
+                "workout": workout_obj,
+            }
+        )
+
+    return {
+        "has_data": True,
+        "latest_date": latest_date,
+        "verdict_level": verdict_level,
+        "verdict_badge": verdict_badge,
+        "headline": headline,
+        "summary": summary,
+        "mismatch_alert": mismatch_alert,
+        "systemic": {
+            "score": sys_score,
+            "status": sys_status_label,
+            "detail": f"Watch Score {int(latest_score) if latest_score is not None else '—'}/100 · Deep {latest_deep:.0f}m" if latest_deep is not None else f"Watch Score {int(latest_score) if latest_score is not None else '—'}/100",
+        },
+        "local": {
+            "score": local_score,
+            "status": local_status_label,
+            "detail": forearm_delta,
+        },
+        "signals": signals,
+        "recent_nights": recent_nights,
+    }
+
+
 def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
     # Return full health series so Bevel-style 30D / 3M / 6M / 1Y / Max switching is instant
     health = compute_health_readiness_series(conn, limit=None)
@@ -694,6 +1462,7 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         dict(r)
         for r in conn.execute("SELECT * FROM coach_memory WHERE active = 1 ORDER BY id ASC").fetchall()
     ]
+    recovery_insights = compute_recovery_insights(health, climbing, finger)
 
     pickups_10 = [f for f in finger if f["protocol_type"] == "pickup_block" and f["edge_mm"] == 10 and f["weight_kg"] is not None]
     pickups_8 = [f for f in finger if f["protocol_type"] == "pickup_block" and f["edge_mm"] == 8 and f["weight_kg"] is not None]
@@ -753,6 +1522,7 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "alerts": alerts,
         "watch_reminder": watch_reminder,
         "health": health,
+        "recovery_insights": recovery_insights,
         "weekly": weekly,
         "today_suggestion": program["today_suggestion"],
         "recent_climbing": climbing["sessions"][-10:][::-1],

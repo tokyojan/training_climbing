@@ -26,6 +26,9 @@ export interface DailyHealthRow {
   body_fat_pct: number | null;
   lean_mass_kg: number | null;
   readiness_score: number | null;
+  deep_60d_avg?: number | null;
+  deep_60d_low?: number | null;
+  deep_60d_high?: number | null;
 }
 
 export interface FingerSession {
@@ -270,6 +273,63 @@ export interface CoachMemoryItem {
   created_at: string;
 }
 
+export interface RecoverySignalCard {
+  id: string;
+  title: string;
+  status: 'good' | 'caution' | 'alert';
+  value: string;
+  baseline: string;
+  delta: string;
+  detail: string;
+}
+
+export interface RecoveryNightWorkout {
+  session_type: string | null;
+  drill_type: string | null;
+  rope_mode: string | null;
+  feeling_strong: number | null;
+  rpe: number | null;
+  peak_pump: number | null;
+  watch_hr_avg: number | null;
+  finger_summary: string | null;
+}
+
+export interface RecoveryNightRow {
+  date: string;
+  sleep_score: number | null;
+  sleep_total_min: number | null;
+  sleep_deep_min: number | null;
+  sleep_rem_min: number | null;
+  sleep_core_min: number | null;
+  sleep_awake_min: number | null;
+  deep_pct: number | null;
+  rem_pct: number | null;
+  core_pct: number | null;
+  bedtime_local: string | null;
+  wake_local: string | null;
+  hrv_ms: number | null;
+  hrv_delta_prev: number | null;
+  hrv_status: 'good' | 'caution' | 'low';
+  rhr_bpm: number | null;
+  rhr_status: 'good' | 'high';
+  resp_rate: number | null;
+  workout: RecoveryNightWorkout | null;
+}
+
+export interface RecoveryInsights {
+  has_data: boolean;
+  latest_date: string | null;
+  verdict_level: 'green' | 'amber' | 'red';
+  verdict_badge: string;
+  headline: string;
+  summary: string;
+  mismatch_alert: string | null;
+  systemic: { score: number; status: string; detail: string };
+  local: { score: number; status: string; detail: string };
+  signals: RecoverySignalCard[];
+  recent_nights: RecoveryNightRow[];
+}
+
 export interface DashboardPayload {
   kpis: {
     current_week_code: string;
@@ -296,6 +356,7 @@ export interface DashboardPayload {
     latest_date: string | null;
     days_since_sync: number | null;
   };
+  recovery_insights?: RecoveryInsights;
   weekly: {
     current_week_code: string;
     days_to_goal: number | null;
