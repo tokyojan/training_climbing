@@ -472,6 +472,7 @@ export function parseJsonLenient(raw: string): unknown {
   if (txt.startsWith('{{') && txt.endsWith('}}')) {
     txt = txt.slice(1, -1).trim();
   }
+  txt = txt.replace(/"([A-Za-z0-9_]+)"\s*:\s*(?=[,}])/g, '"$1": null');
   return JSON.parse(txt);
 }
 

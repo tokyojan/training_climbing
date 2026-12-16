@@ -352,10 +352,11 @@ def _normalize_workout_row(w: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _loads_json_lenient(raw_txt: str) -> Any:
-    """Parse JSON while unwrapping accidental double curly braces {{ ... }} from iOS Shortcuts."""
+    """Parse JSON while unwrapping {{ ... }} and filling blank Shortcut values as null."""
     txt = raw_txt.strip()
     if txt.startswith("{{") and txt.endswith("}}"):
         txt = txt[1:-1].strip()
+    txt = re.sub(r'"([A-Za-z0-9_]+)"\s*:\s*(?=[,}])', r'"\1": null', txt)
     return json.loads(txt)
 
 

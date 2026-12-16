@@ -1,4 +1,4 @@
-const CACHE_NAME = 'climblog-pwa-v6';
+const CACHE_NAME = 'climblog-pwa-v7';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './icon.svg', './apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {

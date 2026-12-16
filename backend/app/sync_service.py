@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -153,6 +154,7 @@ def _try_parse_json_lenient(raw_txt: str) -> Any | None:
         txt = txt[1:-1].strip()
     if not txt or txt[0] not in ("{", "["):
         return None
+    txt = re.sub(r'"([A-Za-z0-9_]+)"\s*:\s*(?=[,}])', r'"\1": null', txt)
     try:
         return json.loads(txt)
     except json.JSONDecodeError:
