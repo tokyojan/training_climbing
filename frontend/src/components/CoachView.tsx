@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import type { CoachConversation, CoachMemoryItem, CoachStatus, StreamProgressState } from '../types';
+import { MarkdownContent, stripMarkdownPreview } from './MarkdownContent';
 
 interface CoachViewProps {
   onOpenSync?: () => void;
@@ -42,6 +43,7 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
   const [showContext, setShowContext] = useState(false);
   const [contextMd, setContextMd] = useState('');
   const [copiedCtx, setCopiedCtx] = useState(false);
+  const [copiedReport, setCopiedReport] = useState(false);
 
   const loadAll = async () => {
     try {
@@ -112,6 +114,13 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
     await navigator.clipboard.writeText(md);
     setCopiedCtx(true);
     setTimeout(() => setCopiedCtx(false), 2000);
+  };
+
+  const handleCopyReport = async () => {
+    if (!activeConv?.response_markdown) return;
+    await navigator.clipboard.writeText(activeConv.response_markdown);
+    setCopiedReport(true);
+    setTimeout(() => setCopiedReport(false), 2000);
   };
 
   const handleRunCoach = async () => {
@@ -436,8 +445,8 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
             </div>
 
             {progress.streamed_text ? (
-              <div className="prose prose-invert max-w-none whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-sm leading-relaxed text-slate-200">
-                {progress.streamed_text}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-4 text-sm text-slate-200">
+                <MarkdownContent content={progress.streamed_text} />
               </div>
             ) : (
               <div className="animate-pulse rounded-xl border border-slate-800 bg-slate-950/60 p-4 text-xs text-slate-400">
@@ -449,7 +458,7 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
 
         {activeConv && !loading && (
           <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
               <div className="flex items-center gap-2">
                 <Brain className="h-4 w-4 text-emerald-400" />
                 <span className="text-sm font-semibold text-white">{activeConv.model_requested}</span>
@@ -457,14 +466,22 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
                   {activeConv.mode}
                 </span>
               </div>
-              <span className="text-xs text-slate-400">
-                {activeConv.created_at.slice(0, 16).replace('T', ' ')}
-                {activeConv.duration_sec ? ` · ${activeConv.duration_sec}s` : ''}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">
+                  {activeConv.created_at.slice(0, 16).replace('T', ' ')}
+                  {activeConv.duration_sec ? ` · ${activeConv.duration_sec}s` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyReport}
+                  className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  {copiedReport ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                  {copiedReport ? 'Copied' : 'Copy'}
+                </button>
+              </div>
             </div>
-            <div className="prose prose-invert max-w-none whitespace-pre-wrap text-sm leading-relaxed text-slate-200">
-              {activeConv.response_markdown}
-            </div>
+            <MarkdownContent content={activeConv.response_markdown} className="text-sm" />
           </div>
         )}
       </div>
@@ -536,7 +553,7 @@ export const CoachView: React.FC<CoachViewProps> = ({ onOpenSync }) => {
                     <span className="text-[10px] text-slate-400">{h.created_at.slice(0, 10)}</span>
                   </div>
                   <div className="mt-1 truncate text-slate-400">
-                    {h.mode}: {h.response_markdown.slice(0, 60)}...
+                    {h.mode}: {stripMarkdownPreview(h.response_markdown).slice(0, 75)}
                   </div>
                 </button>
               ))

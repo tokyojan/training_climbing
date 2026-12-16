@@ -27,9 +27,11 @@ import type {
   CoachStatus,
   ProgramPayload,
   ProgramSession,
+  ProgramWeek,
   SessionPillar,
   StreamProgressState,
 } from '../types';
+import { MarkdownContent } from './MarkdownContent';
 
 interface ProgramViewProps {
   onLogSession: (ps: ProgramSession) => void;
@@ -48,7 +50,10 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showPrinciples, setShowPrinciples] = useState(false);
+  const [showAdaptPanel, setShowAdaptPanel] = useState(false);
+  const [weekFilter, setWeekFilter] = useState<'upcoming' | 'past' | 'all'>('upcoming');
   const abortRef = useRef<AbortController | null>(null);
+  const currentWeekRef = useRef<HTMLDivElement | null>(null);
 
   // Inline editing state
   const [editingSession, setEditingSession] = useState<ProgramSession | null>(null);
@@ -262,6 +267,206 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
     );
   }
 
+  const currentWeek =
+    program.weeks.find((w) => w.week_code === program.current_week_code) ?? null;
+  const upcomingWeeks = program.weeks.filter((w) => w.week_code > program.current_week_code);
+  const pastWeeks = [...program.weeks.filter((w) => w.week_code < program.current_week_code)].reverse();
+  const displayedWeeks =
+    weekFilter === 'upcoming'
+      ? upcomingWeeks
+      : weekFilter === 'past'
+      ? pastWeeks
+      : program.weeks;
+
+  const exactMatchId = program.today_suggestion?.exact_match?.id ?? null;
+  const nextUpcomingId = program.today_suggestion?.next_upcoming?.id ?? null;
+  const adaptPanelVisible = showAdaptPanel || adapting || preview !== null;
+
+  const renderWeekCard = (
+    wk: ProgramWeek,
+    opts: { isCurrent?: boolean; isNextWeek?: boolean; isHero?: boolean } = {}
+  ) => {
+    const isCurrent = Boolean(opts.isCurrent);
+    const isHero = Boolean(opts.isHero);
+    const completedCount = wk.sessions.filter(
+      (s) => s.status === 'completed' || s.status === 'modified'
+    ).length;
+
+    return (
+      <div
+        key={`${isHero ? 'hero-' : ''}${wk.week_code}`}
+        ref={!isHero && isCurrent ? currentWeekRef : undefined}
+        className={`rounded-2xl border p-5 ${
+          isHero
+            ? 'border-2 border-emerald-500/60 bg-gradient-to-br from-emerald-950/30 via-[#111827] to-[#111827] shadow-lg shadow-emerald-950/20'
+            : isCurrent
+            ? 'border-emerald-500/50 bg-[#111827]'
+            : 'border-slate-800 bg-[#111827]'
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {isHero ? (
+              <span className="rounded-lg bg-emerald-500 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-slate-950">
+                This Week
+              </span>
+            ) : isCurrent ? (
+              <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                Current Week
+              </span>
+            ) : opts.isNextWeek ? (
+              <span className="rounded bg-cyan-500/20 px-2 py-0.5 text-[11px] font-semibold text-cyan-300">
+                Next Week
+              </span>
+            ) : null}
+            <span className="font-mono text-sm font-bold text-white">{wk.week_code}</span>
+            <span className="text-xs text-slate-400">{wk.date_range}</span>
+            <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-200">
+              {wk.phase_label}
+            </span>
+            {wk.sessions.length > 0 && (
+              <span className="rounded bg-slate-900 px-2 py-0.5 text-[11px] text-slate-400">
+                {completedCount}/{wk.sessions.length} done
+              </span>
+            )}
+          </div>
+
+          <button
+            onClick={() => handleToggleWeekDeload(wk.week_code, wk.is_deload)}
+            className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+              wk.is_deload
+                ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
+                : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-white'
+            }`}
+          >
+            {wk.is_deload ? '✓ De-load Week' : 'Mark De-load'}
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+          {wk.sessions.map((ps) => {
+            const meta = findMethodMeta(ps.drill_type);
+            const isTodaySession = ps.id === exactMatchId;
+            const isNextSession = !isTodaySession && ps.id === nextUpcomingId;
+            return (
+              <div
+                key={ps.id}
+                className={`flex flex-col justify-between rounded-xl border p-3.5 text-xs ${
+                  isTodaySession || isNextSession
+                    ? 'border-emerald-400/70 bg-emerald-500/10 ring-1 ring-emerald-400/25'
+                    : 'border-slate-800 bg-slate-900/60'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-white">
+                        {ps.weekday} ({ps.date.slice(5)})
+                      </span>
+                      {isTodaySession && (
+                        <span className="rounded bg-emerald-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+                          TODAY
+                        </span>
+                      )}
+                      {isNextSession && (
+                        <span className="rounded bg-cyan-500/25 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                          NEXT UP
+                        </span>
+                      )}
+                    </div>
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        ps.status === 'completed'
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : ps.status === 'modified'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {ps.status}
+                    </span>
+                  </div>
+
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
+                        ps.session_type === 'Endurance'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : ps.session_type === 'Power Endurance'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-violet-500/15 text-violet-300'
+                      }`}
+                    >
+                      {ps.session_type}
+                    </span>
+                    {ps.rope_mode && (
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-cyan-300">
+                        {ps.rope_mode}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-1.5 font-medium text-slate-200">
+                    {meta?.label || ps.drill_type}
+                  </div>
+                  <p className="mt-1 leading-relaxed text-slate-400">
+                    {ps.prescription_summary}
+                  </p>
+                  {ps.include_finger && ps.finger_prescription ? (
+                    <div className="mt-1.5 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
+                      + {ps.finger_prescription}
+                    </div>
+                  ) : null}
+                </div>
+
+                <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
+                  <button
+                    onClick={() => setEditingSession(ps)}
+                    className="flex items-center gap-1 text-slate-400 hover:text-white"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                    Edit
+                  </button>
+                  <button
+                    onClick={() => onLogSession(ps)}
+                    className="flex items-center gap-1 font-semibold text-emerald-400 hover:text-emerald-300"
+                  >
+                    <PlayCircle className="h-3.5 w-3.5" />
+                    Log This
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {isHero && (wk.actual_climbing?.length || wk.actual_finger?.length) ? (
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3 text-[11px]">
+            <span className="font-semibold text-slate-400">Already logged this week:</span>
+            {wk.actual_climbing?.map((c, idx) => (
+              <span
+                key={`ac-${idx}`}
+                className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-slate-200"
+              >
+                {c.date.slice(5)} · <strong className="text-emerald-300">{c.session_type || 'Climbing'}</strong>
+                {c.rpe ? ` · RPE ${c.rpe}` : ''}
+                {c.feeling_strong ? ` · Strong ${c.feeling_strong}/5` : ''}
+              </span>
+            ))}
+            {wk.actual_finger?.map((f, idx) => (
+              <span
+                key={`af-${idx}`}
+                className="rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1 text-amber-200"
+              >
+                {f.date.slice(5)} · Finger {f.edge_mm ?? ''}mm {f.weight_kg ? `@ ${f.weight_kg}kg` : ''}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
       {program.watch_reminder?.needs_update && (
@@ -284,7 +489,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
         </div>
       )}
 
-      {/* Header + 6-Pathway Principles Drawer */}
+      {/* Header + Action Toggles */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="flex items-center gap-2 text-lg font-semibold text-white">
@@ -293,17 +498,28 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
             {program.days_to_goal !== null ? ` (${program.days_to_goal}d to ${program.goal_label})` : ''}
           </h2>
           <p className="text-xs text-slate-400">
-            Editable schedule integrated into your Mac & iPhone logger, dynamically adaptable by your AI Coach.
+            This week is pinned first so you can immediately see today&apos;s and upcoming sessions.
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
           <button
+            onClick={() => setShowAdaptPanel((v) => !v)}
+            className={`flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+              adaptPanelVisible
+                ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                : 'border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-500'
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {adaptPanelVisible ? 'Hide AI Adapter' : 'Adapt with AI'}
+          </button>
+          <button
             onClick={() => setShowPrinciples((v) => !v)}
             className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
           >
             <BookOpen className="h-3.5 w-3.5 text-cyan-400" />
-            {showPrinciples ? 'Hide Evidence Rules' : '6-Pathway & Book Rules'}
+            {showPrinciples ? 'Hide Rules' : 'Book Rules'}
           </button>
           <button
             onClick={handleCopyPlanForPhone}
@@ -335,8 +551,16 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
         </div>
       )}
 
-      {/* AI Program Adaptation Panel */}
-      <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5 space-y-4">
+      {/* Pinned Current Week Hero Card */}
+      {currentWeek ? (
+        <section className="space-y-2">
+          {renderWeekCard(currentWeek, { isCurrent: true, isHero: true })}
+        </section>
+      ) : null}
+
+      {/* Collapsible AI Program Adaptation Panel */}
+      {adaptPanelVisible && (
+        <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -501,9 +725,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
                 </button>
               </div>
             </div>
-            <div className="whitespace-pre-wrap text-xs leading-relaxed text-slate-200">
-              {preview.insights_markdown}
-            </div>
+            <MarkdownContent content={preview.insights_markdown} className="text-xs" />
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
               {preview.proposed_weeks.map((pw) => (
                 <div key={pw.week_code} className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs">
@@ -522,128 +744,59 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
             </div>
           </div>
         )}
-      </div>
+        </div>
+      )}
 
-      {/* Program Weeks Timeline */}
+      {/* Remaining Weeks Selector + Chronological Schedule */}
       <div className="space-y-4">
-        {[...program.weeks].reverse().map((wk) => {
-          const isCurrent = wk.week_code === program.current_week_code;
-          return (
-            <div
-              key={wk.week_code}
-              className={`rounded-2xl border p-5 ${
-                isCurrent
-                  ? 'border-emerald-500/50 bg-[#111827]'
-                  : 'border-slate-800 bg-[#111827]'
-              }`}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-1 text-xs">
+            {[
+              { id: 'upcoming', label: `Upcoming Weeks (${upcomingWeeks.length})` },
+              { id: 'past', label: `Past Weeks (${pastWeeks.length})` },
+              { id: 'all', label: `All Weeks (${program.weeks.length})` },
+            ].map((tabItem) => (
+              <button
+                key={tabItem.id}
+                onClick={() => setWeekFilter(tabItem.id as typeof weekFilter)}
+                className={`rounded-lg px-3 py-1.5 font-medium transition ${
+                  weekFilter === tabItem.id
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {tabItem.label}
+              </button>
+            ))}
+          </div>
+
+          {weekFilter === 'all' && currentWeek && (
+            <button
+              type="button"
+              onClick={() =>
+                currentWeekRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+              }
+              className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-sm font-bold text-white">{wk.week_code}</span>
-                  <span className="text-xs text-slate-400">{wk.date_range}</span>
-                  <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-200">
-                    {wk.phase_label}
-                  </span>
-                  {isCurrent && (
-                    <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                      Current Week
-                    </span>
-                  )}
-                </div>
+              Jump to This Week ({currentWeek.week_code})
+            </button>
+          )}
+        </div>
 
-                <button
-                  onClick={() => handleToggleWeekDeload(wk.week_code, wk.is_deload)}
-                  className={`rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
-                    wk.is_deload
-                      ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200'
-                      : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {wk.is_deload ? '✓ De-load Week' : 'Mark De-load'}
-                </button>
-              </div>
-
-              <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
-                {wk.sessions.map((ps) => {
-                  const meta = findMethodMeta(ps.drill_type);
-                  return (
-                    <div
-                      key={ps.id}
-                      className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 text-xs"
-                    >
-                      <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-white">
-                            {ps.weekday} ({ps.date.slice(5)})
-                          </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
-                              ps.status === 'completed'
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : ps.status === 'modified'
-                                ? 'bg-amber-500/20 text-amber-300'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {ps.status}
-                          </span>
-                        </div>
-
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          <span
-                            className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                              ps.session_type === 'Endurance'
-                                ? 'bg-emerald-500/15 text-emerald-300'
-                                : ps.session_type === 'Power Endurance'
-                                ? 'bg-amber-500/15 text-amber-300'
-                                : 'bg-violet-500/15 text-violet-300'
-                            }`}
-                          >
-                            {ps.session_type}
-                          </span>
-                          {ps.rope_mode && (
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-cyan-300">
-                              {ps.rope_mode}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="mt-1.5 font-medium text-slate-200">
-                          {meta?.label || ps.drill_type}
-                        </div>
-                        <p className="mt-1 leading-relaxed text-slate-400">
-                          {ps.prescription_summary}
-                        </p>
-                        {ps.include_finger && ps.finger_prescription ? (
-                          <div className="mt-1.5 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
-                            + {ps.finger_prescription}
-                          </div>
-                        ) : null}
-                      </div>
-
-                      <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
-                        <button
-                          onClick={() => setEditingSession(ps)}
-                          className="flex items-center gap-1 text-slate-400 hover:text-white"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => onLogSession(ps)}
-                          className="flex items-center gap-1 font-semibold text-emerald-400 hover:text-emerald-300"
-                        >
-                          <PlayCircle className="h-3.5 w-3.5" />
-                          Log This
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+        <div className="space-y-4">
+          {displayedWeeks.length === 0 ? (
+            <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5 text-xs text-slate-400">
+              No weeks in this view.
             </div>
-          );
-        })}
+          ) : (
+            displayedWeeks.map((wk, idx) =>
+              renderWeekCard(wk, {
+                isCurrent: wk.week_code === program.current_week_code,
+                isNextWeek: weekFilter === 'upcoming' && idx === 0,
+              })
+            )
+          )}
+        </div>
       </div>
 
       {/* Inline Session Edit Modal */}
