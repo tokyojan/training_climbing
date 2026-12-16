@@ -42,6 +42,7 @@ import {
 import {
   addOfflineEntry,
   buildExportPayloadJson,
+  computeClientSleepScore,
   computeIsoWeekCode,
   consumeUrlHealthHash,
   deleteOfflineEntry,
@@ -49,15 +50,19 @@ import {
   initPersistentHealth,
   initPersistentStorage,
   loadLastVenues,
+  loadManualHealthDays,
   loadOfflineEntries,
   loadOfflineHealth,
+  markAllManualHealthSynced,
   markAllSynced,
   parseIncomingHealthPayload,
   parseJsonLenient,
   PUMP_SCALE_REF,
+  recordManualHealthDay,
   saveLastVenue,
   saveOfflineHealthDays,
   updateOfflineEntry,
+  type ManualHealthRecord,
   type OfflineClimbingEntry,
   type OfflineEntry,
   type OfflineFingerEntry,
@@ -160,6 +165,15 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     consumeUrlHealthHash();
     return loadOfflineHealth();
   });
+  const [manualHealthByDate, setManualHealthByDate] = useState<Record<string, ManualHealthRecord>>(
+    () => loadManualHealthDays()
+  );
+  const [showWatchForm, setShowWatchForm] = useState<boolean>(false);
+  const [wSleepHr, setWSleepHr] = useState<string>('');
+  const [wSleepMin, setWSleepMin] = useState<string>('');
+  const [wHrv, setWHrv] = useState<string>('');
+  const [wRhr, setWRhr] = useState<string>('');
+  const [wWeight, setWWeight] = useState<string>('');
   const [toast, setToast] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -234,8 +248,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     void initPersistentStorage().then((restored) => {
       if (restored && restored.length > 0) setEntries(restored);
     });
-    void initPersistentHealth().then((restoredHealth) => {
-      if (restoredHealth) setHealthByDate((prev) => ({ ...restoredHealth, ...prev }));
+    void initPersistentHealth().then(({ health, manual }) => {
+      if (health) setHealthByDate((prev) => ({ ...health, ...prev }));
+      if (manual) setManualHealthByDate((prev) => ({ ...manual, ...prev }));
     });
 
     if (isStandalonePwa) {
@@ -457,6 +472,95 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     setTimeout(() => setToast(null), 4000);
   };
 
+  const parseWatchDrawerInputs = () => {
+    const h = wSleepHr.trim() !== '' ? Number(wSleepHr) : null;
+    const m = wSleepMin.trim() !== '' ? Number(wSleepMin) : null;
+    const hasSleep = (h !== null && Number.isFinite(h)) || (m !== null && Number.isFinite(m));
+    const sleepTotalMin = hasSleep
+      ? Math.max(0, Math.round(((Number.isFinite(h) ? h! : 0) * 60 + (Number.isFinite(m) ? m! : 0)) * 10) / 10)
+      : null;
+    const hrvVal = wHrv.trim() !== '' && Number.isFinite(Number(wHrv)) ? Number(wHrv) : null;
+    const rhrVal = wRhr.trim() !== '' && Number.isFinite(Number(wRhr)) ? Number(wRhr) : null;
+    const weightVal = wWeight.trim() !== '' && Number.isFinite(Number(wWeight)) ? Number(wWeight) : null;
+    const hasAny = sleepTotalMin !== null || hrvVal !== null || rhrVal !== null || weightVal !== null;
+    return { sleepTotalMin, hrvVal, rhrVal, weightVal, hasAny };
+  };
+
+  const openWatchForm = (dateStr: string) => {
+    if (showWatchForm) {
+      setShowWatchForm(false);
+      return;
+    }
+    const existing = healthByDate[dateStr];
+    if (existing?.sleep_total_min && existing.sleep_total_min > 0) {
+      setWSleepHr(String(Math.floor(existing.sleep_total_min / 60)));
+      setWSleepMin(String(Math.round(existing.sleep_total_min % 60)));
+    } else {
+      setWSleepHr('');
+      setWSleepMin('');
+    }
+    setWHrv(existing?.hrv_effective_ms != null ? String(Math.round(existing.hrv_effective_ms)) : '');
+    setWRhr(existing?.rhr_bpm != null ? String(Math.round(existing.rhr_bpm)) : '');
+    setWWeight(existing?.body_mass_kg != null ? String(existing.body_mass_kg) : '');
+    setShowWatchForm(true);
+  };
+
+  const commitWatchCheckIn = async (
+    targetDate: string,
+    manualScoreStr?: string,
+    silent = false
+  ): Promise<DailyHealthRow | null> => {
+    const { sleepTotalMin, hrvVal, rhrVal, weightVal, hasAny } = parseWatchDrawerInputs();
+    const scoreOverride =
+      manualScoreStr && manualScoreStr.trim() !== '' && Number.isFinite(Number(manualScoreStr))
+        ? Math.max(10, Math.min(100, Math.round(Number(manualScoreStr))))
+        : null;
+    if (!hasAny && scoreOverride === null) {
+      if (!silent) showToast('Enter Sleep hours/min, HRV, RHR, or Weight first.');
+      return null;
+    }
+
+    const { healthMap, manualMap, row } = recordManualHealthDay(
+      {
+        date: targetDate,
+        sleep_total_min: sleepTotalMin,
+        sleep_score: scoreOverride,
+        hrv_ms: hrvVal,
+        rhr_bpm: rhrVal,
+        body_mass_kg: weightVal,
+      },
+      false
+    );
+    setHealthByDate(healthMap);
+    setManualHealthByDate(manualMap);
+    setShowWatchForm(false);
+
+    if (!isStandalonePwa) {
+      try {
+        await api.ingestHealth({
+          schema: 'climblog-health-v1',
+          date: row.date,
+          sleep_total_min: row.sleep_total_min,
+          sleep_score: row.sleep_score,
+          sleep_source: 'Watch Check-In',
+          hrv_ms: row.hrv_ms,
+          rhr_bpm: row.rhr_bpm,
+          body_mass_kg: row.body_mass_kg,
+        });
+        setManualHealthByDate(markAllManualHealthSynced());
+        if (onDirectSaved) await onDirectSaved();
+        if (!silent) showToast(`Saved Watch check-in for ${targetDate} to Mac DB!`);
+        return row;
+      } catch {
+        // offline fallback
+      }
+    }
+    if (!silent) {
+      showToast(`Saved Watch check-in (${targetDate})! Tap Copy JSON or Sync when ready.`);
+    }
+    return row;
+  };
+
   const resolveWatchScore = (dateStr: string, manualStr: string): number | null => {
     const watch = healthByDate[dateStr]?.sleep_score;
     if (watch !== undefined && watch !== null) return watch;
@@ -536,7 +640,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleSaveFinger = async () => {
-    const watchScore = resolveWatchScore(fDate, fManualSleepScore);
+    let savedHealthRow: DailyHealthRow | null = null;
+    if (showWatchForm) {
+      savedHealthRow = await commitWatchCheckIn(fDate, fManualSleepScore, true);
+    }
+    const watchScore = savedHealthRow?.sleep_score ?? resolveWatchScore(fDate, fManualSleepScore);
     const doneCount = completedSets.filter(Boolean).length;
     const isCompleted = doneCount === 0 || doneCount === completedSets.length;
     const rawNote = fNotes.trim();
@@ -597,6 +705,10 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleSaveClimbing = async () => {
+    let savedHealthRow: DailyHealthRow | null = null;
+    if (showWatchForm) {
+      savedHealthRow = await commitWatchCheckIn(cDate, cManualSleepScore, true);
+    }
     const cleanSets = cSetLogs.map((s, idx) => ({
       ...s,
       set_num: idx + 1,
@@ -623,7 +735,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       : 'Outdoor Crag';
     if (cVenueName.trim()) saveLastVenue(cIndoor, cVenueName.trim());
 
-    const watchScore = resolveWatchScore(cDate, cManualSleepScore);
+    const watchScore = savedHealthRow?.sleep_score ?? resolveWatchScore(cDate, cManualSleepScore);
     const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
     const entry: OfflineClimbingEntry = {
       id: editingId || `c-${Date.now()}`,
@@ -681,21 +793,23 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleShareToMac = async () => {
-    if (entries.length === 0) {
-      showToast('No logged sessions yet to export.');
+    const healthCount = Object.keys(manualHealthByDate).length;
+    if (entries.length === 0 && healthCount === 0) {
+      showToast('No logged sessions or Watch check-ins yet to export.');
       return;
     }
     try {
-      const mode = await exportAndShareEntries(entries);
+      const mode = await exportAndShareEntries(entries, manualHealthByDate);
       if (mode === 'cancelled') {
         showToast('Share cancelled — logs remain safely stored on phone.');
         return;
       }
       setEntries(markAllSynced());
+      setManualHealthByDate(markAllManualHealthSynced());
       showToast(
         mode === 'shared'
           ? 'Saved/Shared! Put the JSON in iCloud Drive → training_tracker/inbox'
-          : 'Downloaded timestamped gym-log JSON! Drop into data/inbox/ on Mac.'
+          : 'Downloaded gym-log JSON! Drop into data/inbox/ on Mac.'
       );
     } catch (e) {
       showToast(`Export failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -703,16 +817,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleCopyLogsJson = async () => {
-    if (entries.length === 0) {
-      showToast('No logged sessions yet to copy.');
+    const healthCount = Object.keys(manualHealthByDate).length;
+    if (entries.length === 0 && healthCount === 0) {
+      showToast('No logged sessions or Watch check-ins yet to copy.');
       return;
     }
     try {
-      await navigator.clipboard.writeText(buildExportPayloadJson(entries));
+      await navigator.clipboard.writeText(buildExportPayloadJson(entries, manualHealthByDate));
       setEntries(markAllSynced());
-      showToast('Copied all logs JSON to Clipboard! On Mac: Sync / Inbox → Paste Phone JSON.');
+      setManualHealthByDate(markAllManualHealthSynced());
+      showToast('Copied logs & Watch JSON! On Mac: Sync / Inbox → Paste Phone JSON.');
     } catch {
-      showToast('Clipboard permission denied — use Sync / Share button instead.');
+      showToast('Clipboard permission denied — use Sync button instead.');
     }
   };
 
@@ -774,8 +890,21 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     }
   };
 
-  const unsyncedCount = entries.filter((e) => !e.synced).length;
+  const unsyncedWorkoutsCount = entries.filter((e) => !e.synced).length;
+  const unsyncedHealthCount = Object.values(manualHealthByDate).filter((h) => !h.synced).length;
+  const unsyncedCount = unsyncedWorkoutsCount + unsyncedHealthCount;
   const pumpInfo = PUMP_SCALE_REF.find((p) => p.level === cPump);
+
+  const parsedDrawerInputs = parseWatchDrawerInputs();
+  const previewSleepScore =
+    parsedDrawerInputs.sleepTotalMin !== null && parsedDrawerInputs.sleepTotalMin > 0
+      ? computeClientSleepScore({
+          sleep_total_min: parsedDrawerInputs.sleepTotalMin,
+          sleep_deep_min: activeWatchDay?.sleep_deep_min ?? null,
+          sleep_rem_min: activeWatchDay?.sleep_rem_min ?? null,
+          sleep_awake_min: activeWatchDay?.sleep_awake_min ?? null,
+        })
+      : null;
 
   const fmtTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -794,37 +923,58 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const renderSleepSelector = (
+    targetDate: string,
     sleepOk: boolean | null,
     setSleepOk: (v: boolean) => void,
     manualScore: string,
     setManualScore: (v: string) => void
   ) => (
-    <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs space-y-2">
+    <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 font-medium text-slate-300">
           <Moon className="h-3.5 w-3.5 text-sky-400" />
-          Sleep & Feeling Rested
+          Sleep & Watch Recovery
         </span>
-        {activeWatchDay?.sleep_score ? (
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {activeWatchDay?.sleep_score ? (
             <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
               Watch Sleep: {activeWatchDay.sleep_score}/100
               {activeWatchDay.sleep_total_min ? ` (${(activeWatchDay.sleep_total_min / 60).toFixed(1)}h)` : ''}
             </span>
-            {activeWatchDay.hrv_effective_ms ? (
-              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
-                HRV {Math.round(activeWatchDay.hrv_effective_ms)}ms
-              </span>
-            ) : null}
-            {activeWatchDay.rhr_bpm ? (
-              <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-300">
-                RHR {Math.round(activeWatchDay.rhr_bpm)}
-              </span>
-            ) : null}
-          </div>
-        ) : (
-          <label className="flex items-center gap-1.5 text-[11px] text-slate-400">
-            <span>Sleep Score:</span>
+          ) : null}
+          {activeWatchDay?.hrv_effective_ms ? (
+            <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+              HRV {Math.round(activeWatchDay.hrv_effective_ms)}ms
+            </span>
+          ) : null}
+          {activeWatchDay?.rhr_bpm ? (
+            <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-300">
+              RHR {Math.round(activeWatchDay.rhr_bpm)}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => openWatchForm(targetDate)}
+            className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+              showWatchForm
+                ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                : 'border-slate-700 bg-slate-900 text-sky-300 hover:border-sky-500/50'
+            }`}
+          >
+            {showWatchForm ? 'Close' : activeWatchDay ? 'Edit Watch' : '+ Log Watch'}
+          </button>
+        </div>
+      </div>
+
+      {!activeWatchDay && !showWatchForm && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>
+            {latestHealthDay
+              ? `Latest Watch data: ${latestHealthDay.date} (Sleep ${latestHealthDay.sleep_score ?? '—'}/100).`
+              : 'Tap + Log Watch to enter Sleep, HRV & RHR from Apple Health.'}
+          </span>
+          <label className="flex items-center gap-1 text-slate-400">
+            <span>Score:</span>
             <input
               type="number"
               inputMode="numeric"
@@ -833,18 +983,101 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               placeholder={latestHealthDay?.sleep_score ? String(latestHealthDay.sleep_score) : '—'}
               value={manualScore}
               onChange={(e) => setManualScore(e.target.value)}
-              className="w-16 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-white"
+              className="w-14 rounded-lg border border-slate-700 bg-slate-900 px-1.5 py-1 text-center font-mono text-white"
             />
           </label>
-        )}
-      </div>
-      {!activeWatchDay && (
-        <div className="text-[11px] text-slate-500">
-          {latestHealthDay
-            ? `Latest synced Watch data is from ${latestHealthDay.date} (Sleep ${latestHealthDay.sleep_score ?? '—'}/100). Run Morning Shortcut or import bundle for today.`
-            : 'Sync Watch health via Morning Shortcut or iCloud bundle to auto-fill Sleep Score, HRV & RHR.'}
         </div>
       )}
+
+      {showWatchForm && (
+        <div className="rounded-xl border border-sky-500/30 bg-slate-900/90 p-2.5 space-y-2">
+          <div className="flex items-center justify-between text-[11px]">
+            <span className="font-semibold text-sky-300">Quick Watch Check-In ({targetDate})</span>
+            {previewSleepScore !== null ? (
+              <span className="rounded bg-sky-500/20 px-2 py-0.5 font-mono font-bold text-sky-200">
+                Sleep Score: {previewSleepScore}/100
+              </span>
+            ) : (
+              <span className="text-slate-400">Read from Apple Health</span>
+            )}
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            <label className="block">
+              <span className="block text-[10px] text-slate-400">Sleep hr</span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={16}
+                placeholder="7"
+                value={wSleepHr}
+                onChange={(e) => setWSleepHr(e.target.value)}
+                className="mt-0.5 min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 text-center font-mono text-sm text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-[10px] text-slate-400">Min</span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={59}
+                placeholder="35"
+                value={wSleepMin}
+                onChange={(e) => setWSleepMin(e.target.value)}
+                className="mt-0.5 min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 text-center font-mono text-sm text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-[10px] text-slate-400">HRV ms</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                placeholder="55"
+                value={wHrv}
+                onChange={(e) => setWHrv(e.target.value)}
+                className="mt-0.5 min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 text-center font-mono text-sm text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-[10px] text-slate-400">RHR</span>
+              <input
+                type="number"
+                inputMode="numeric"
+                placeholder="52"
+                value={wRhr}
+                onChange={(e) => setWRhr(e.target.value)}
+                className="mt-0.5 min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 text-center font-mono text-sm text-white"
+              />
+            </label>
+            <label className="block">
+              <span className="block text-[10px] text-slate-400">Wt kg</span>
+              <input
+                type="number"
+                inputMode="decimal"
+                step={0.1}
+                placeholder={latestHealthDay?.body_mass_kg ? String(latestHealthDay.body_mass_kg) : '70'}
+                value={wWeight}
+                onChange={(e) => setWWeight(e.target.value)}
+                className="mt-0.5 min-h-[40px] w-full rounded-lg border border-slate-700 bg-slate-950 px-1.5 text-center font-mono text-sm text-white"
+              />
+            </label>
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] text-slate-400">
+              Bundled in Copy JSON &amp; Sync automatically
+            </span>
+            <button
+              type="button"
+              onClick={() => void commitWatchCheckIn(targetDate, manualScore)}
+              className="min-h-[38px] rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white active:scale-95"
+            >
+              Save Watch Data
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-2 gap-2">
         <button
           onClick={() => setSleepOk(true)}
@@ -879,9 +1112,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             <div className="text-sm font-bold text-white">ClimbLog Mobile</div>
             <div className="text-[11px] text-slate-400">
               {unsyncedCount > 0 ? (
-                <span className="font-medium text-amber-300">{unsyncedCount} unsynced log(s)</span>
+                <span className="font-medium text-amber-300">{unsyncedCount} unsynced item(s)</span>
               ) : (
-                <span className="text-emerald-400">All {entries.length} logs saved & synced</span>
+                <span className="text-emerald-400">
+                  {entries.length} logs &amp; {Object.keys(manualHealthByDate).length} Watch check-ins synced
+                </span>
               )}
             </div>
           </div>
@@ -947,15 +1182,16 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
         {showSyncGuide && (
           <div className="rounded-xl border border-cyan-500/30 bg-slate-950/80 p-2.5 text-[11px] leading-relaxed text-slate-300 space-y-1.5">
-            <div className="font-semibold text-cyan-300">How Automatic Sync Works</div>
+            <div className="font-semibold text-cyan-300">Fast Free Sync (No Shortcuts Needed)</div>
             <div>
-              <strong className="text-white">1. Logs → Mac:</strong> Tap <strong>Sync</strong> above → <strong>Save to Files</strong> → pick{' '}
-              <code className="text-emerald-300">iCloud Drive / training_tracker / inbox</code>. Your Mac watches that folder every 10s automatically.
+              <strong className="text-white">1. 5-Sec Watch Check-In:</strong> Tap <strong>+ Log Watch</strong> below to enter Sleep (hr/min), HRV &amp; RHR from Apple Health.
             </div>
             <div>
-              <strong className="text-white">2. Watch → Phone & Mac:</strong> Tap <strong>File</strong> above and pick{' '}
-              <code className="text-sky-300">iCloud Drive / training_tracker / iphone-sync-bundle.json</code> (auto-updated by Mac) or a{' '}
-              <code className="text-sky-300">health-*.json</code> Shortcut drop.
+              <strong className="text-white">2. Phone → Mac:</strong> Tap <strong>Copy JSON</strong> → on Mac click <strong>Sync / Inbox → Paste Phone JSON</strong> (Universal Clipboard), or tap <strong>Sync</strong> → save to{' '}
+              <code className="text-emerald-300">iCloud Drive/training_tracker/inbox</code>.
+            </div>
+            <div>
+              <strong className="text-white">3. Full Watch History / Plan → Phone:</strong> On iPhone Apple Health → Profile → <strong>Export All Health Data</strong> → save to <code className="text-sky-300">training_tracker/inbox</code> whenever you remember. On Mac click <strong>Copy Bundle for iPhone</strong> → tap <strong>Paste</strong> here (or <strong>File</strong> → <code className="text-sky-300">iphone-sync-bundle.json</code>).
             </div>
           </div>
         )}
@@ -1508,7 +1744,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </div>
 
           {/* Sleep OK / NOK */}
-          {renderSleepSelector(cSleepOk, setCSleepOk, cManualSleepScore, setCManualSleepScore)}
+          {renderSleepSelector(cDate, cSleepOk, setCSleepOk, cManualSleepScore, setCManualSleepScore)}
 
           {/* Feeling Strong (1–5) */}
           <div>
@@ -1864,7 +2100,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           </div>
 
           {/* Sleep OK / NOK */}
-          {renderSleepSelector(fSleepOk, setFSleepOk, fManualSleepScore, setFManualSleepScore)}
+          {renderSleepSelector(fDate, fSleepOk, setFSleepOk, fManualSleepScore, setFManualSleepScore)}
 
           {/* Feeling Strong (1–5) */}
           <div>

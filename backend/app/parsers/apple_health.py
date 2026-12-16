@@ -296,8 +296,11 @@ def _normalize_shortcut_day(row: dict[str, Any]) -> dict[str, Any] | None:
     sleep_total = _flex_float(row.get("sleep_total_min"))
     if sleep_total is None:
         sleep_hrs = _flex_float(row.get("sleep_hours"))
-        if sleep_hrs is not None:
-            sleep_total = round(sleep_hrs * 60.0, 1)
+        sleep_mins = _flex_float(row.get("sleep_minutes"))
+        if sleep_mins is None:
+            sleep_mins = _flex_float(row.get("sleep_min"))
+        if sleep_hrs is not None or sleep_mins is not None:
+            sleep_total = round((sleep_hrs or 0.0) * 60.0 + (sleep_mins or 0.0), 1)
 
     def _mins_or_hrs(min_key: str, hrs_key: str) -> float | None:
         v = _flex_float(row.get(min_key))
@@ -314,7 +317,7 @@ def _normalize_shortcut_day(row: dict[str, Any]) -> dict[str, Any] | None:
         "sleep_core_min": _mins_or_hrs("sleep_core_min", "sleep_core_hours"),
         "sleep_awake_min": _mins_or_hrs("sleep_awake_min", "sleep_awake_hours"),
         "sleep_score": _flex_float(row.get("sleep_score")),
-        "sleep_source": str(row.get("sleep_source") or "Apple Watch Shortcut"),
+        "sleep_source": str(row.get("sleep_source") or "Watch Check-In"),
         "bedtime_local": row.get("bedtime_local"),
         "wake_local": row.get("wake_local"),
         "timezone": row.get("timezone"),
@@ -354,7 +357,7 @@ def _normalize_workout_row(w: dict[str, Any]) -> dict[str, Any] | None:
 def _loads_json_lenient(raw_txt: str) -> Any:
     """Parse JSON while unwrapping {{ ... }} and filling blank Shortcut values as null."""
     txt = raw_txt.strip()
-    if txt.startswith("{{") and txt.endswith("}}"):
+    while txt.startswith("{{") and txt.endswith("}}"):
         txt = txt[1:-1].strip()
     txt = re.sub(r'"([A-Za-z0-9_]+)"\s*:\s*(?=[,}])', r'"\1": null', txt)
     return json.loads(txt)

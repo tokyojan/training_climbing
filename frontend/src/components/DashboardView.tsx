@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   CalendarClock,
@@ -8,6 +8,7 @@ import {
   Moon,
   Sparkles,
 } from 'lucide-react';
+import { api } from '../lib/api';
 import { findMethodMeta } from '../lib/methodCatalog';
 import type { DashboardPayload } from '../types';
 import { BevelTrendsPanel } from './BevelTrendsPanel';
@@ -16,13 +17,63 @@ interface DashboardViewProps {
   data: DashboardPayload;
   onGoToCoach: () => void;
   onGoToProgram: () => void;
+  onRefresh?: () => Promise<void>;
+}
+
+function localTodayIso(): string {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
   data,
   onGoToCoach,
   onGoToProgram,
+  onRefresh,
 }) => {
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [qDate, setQDate] = useState(localTodayIso);
+  const [qSleepHr, setQSleepHr] = useState('');
+  const [qSleepMin, setQSleepMin] = useState('');
+  const [qHrv, setQHrv] = useState('');
+  const [qRhr, setQRhr] = useState('');
+  const [qWeight, setQWeight] = useState('');
+  const [qSaving, setQSaving] = useState(false);
+
+  const handleQuickWatchSave = async () => {
+    const h = qSleepHr.trim() !== '' ? Number(qSleepHr) : null;
+    const m = qSleepMin.trim() !== '' ? Number(qSleepMin) : null;
+    const sleepMin =
+      (h !== null && Number.isFinite(h)) || (m !== null && Number.isFinite(m))
+        ? Math.max(0, Math.round(((Number.isFinite(h) ? h! : 0) * 60 + (Number.isFinite(m) ? m! : 0)) * 10) / 10)
+        : null;
+    const hrvVal = qHrv.trim() !== '' && Number.isFinite(Number(qHrv)) ? Number(qHrv) : null;
+    const rhrVal = qRhr.trim() !== '' && Number.isFinite(Number(qRhr)) ? Number(qRhr) : null;
+    const wtVal = qWeight.trim() !== '' && Number.isFinite(Number(qWeight)) ? Number(qWeight) : null;
+    if (sleepMin === null && hrvVal === null && rhrVal === null && wtVal === null) return;
+    setQSaving(true);
+    try {
+      await api.ingestHealth({
+        schema: 'climblog-health-v1',
+        date: qDate,
+        sleep_total_min: sleepMin,
+        sleep_source: 'Watch Check-In',
+        hrv_ms: hrvVal,
+        rhr_bpm: rhrVal,
+        body_mass_kg: wtVal,
+      });
+      setQuickOpen(false);
+      setQSleepHr('');
+      setQSleepMin('');
+      setQHrv('');
+      setQRhr('');
+      setQWeight('');
+      if (onRefresh) await onRefresh();
+    } finally {
+      setQSaving(false);
+    }
+  };
   const { kpis, alerts, health, weekly, today_suggestion, recent_climbing, recent_finger } = data;
   const latestHealth = health.latest;
   const baselines = health.baselines;
@@ -59,11 +110,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
               Watch Sleep Score ({health.latest_date || 'N/A'})
             </span>
-            <Moon className="h-4 w-4 text-sky-400" />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setQuickOpen((v) => !v)}
+                className="rounded-md border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/20"
+              >
+                {quickOpen ? 'Close' : '+ Log'}
+              </button>
+              <Moon className="h-4 w-4 text-sky-400" />
+            </div>
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-3xl font-bold text-white">
@@ -118,6 +178,75 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       </div>
+
+      {quickOpen && (
+        <div className="rounded-2xl border border-sky-500/30 bg-[#111827] p-4">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold text-sky-300">
+              Quick Watch Check-In (updates Mac &amp; iPhone sync bundle)
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
+            <input
+              type="date"
+              value={qDate}
+              onChange={(e) => setQDate(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="number"
+              min={0}
+              max={16}
+              placeholder="Sleep hr"
+              value={qSleepHr}
+              onChange={(e) => setQSleepHr(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="number"
+              min={0}
+              max={59}
+              placeholder="Sleep min"
+              value={qSleepMin}
+              onChange={(e) => setQSleepMin(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="number"
+              step={0.1}
+              placeholder="HRV ms"
+              value={qHrv}
+              onChange={(e) => setQHrv(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            />
+            <input
+              type="number"
+              placeholder="RHR bpm"
+              value={qRhr}
+              onChange={(e) => setQRhr(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="number"
+                step={0.1}
+                placeholder="Wt kg"
+                value={qWeight}
+                onChange={(e) => setQWeight(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={handleQuickWatchSave}
+                disabled={qSaving}
+                className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+              >
+                {qSaving ? '...' : 'Save'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Alerts */}
       {alerts.length > 0 && (

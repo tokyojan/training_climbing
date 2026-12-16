@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Copy, FolderSync, Loader2, NotebookPen, Upload, X, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Copy, FolderSync, Loader2, Moon, NotebookPen, Smartphone, Upload, X, CheckCircle2, AlertCircle } from 'lucide-react';
 import { api } from '../lib/api';
+import { parseJsonLenient } from '../lib/offlineStore';
 import type { AppSettings, SyncStatus } from '../types';
 
 interface SyncModalProps {
@@ -9,18 +10,11 @@ interface SyncModalProps {
   onSynced: () => Promise<void>;
 }
 
-const SHORTCUT_TEMPLATE = JSON.stringify(
-  {
-    schema: 'climblog-health-v1',
-    date: 'YYYY-MM-DD',
-    sleep_hours: 7.5,
-    hrv_ms: 58,
-    rhr_bpm: 49,
-    body_mass_kg: 70.0,
-  },
-  null,
-  2
-);
+function localTodayIso(): string {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
+}
 
 export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced }) => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -30,6 +24,13 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+
+  const [wDate, setWDate] = useState(localTodayIso);
+  const [wSleepHr, setWSleepHr] = useState('');
+  const [wSleepMin, setWSleepMin] = useState('');
+  const [wHrv, setWHrv] = useState('');
+  const [wRhr, setWRhr] = useState('');
+  const [wWeight, setWWeight] = useState('');
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +52,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
     try {
       const res = await api.runSync(force);
       setStatusMsg(
-        `Scanned inbox: ${res.files_processed} file(s) processed, ${res.climbing_upserted} climbing & ${res.finger_upserted} finger records upserted.`
+        `Scanned inbox: ${res.files_processed} file(s) processed (${res.climbing_upserted} climbing, ${res.finger_upserted} finger, ${res.health_days_upserted ?? 0} Watch health day(s)).`
       );
       await onSynced();
     } catch (e) {
@@ -104,29 +105,35 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
     setStatusMsg(null);
     try {
       const txt = await navigator.clipboard.readText();
-      if (!txt || !txt.trim().startsWith('{') && !txt.trim().startsWith('[')) {
-        setErrorMsg('Clipboard does not contain exported gym-log JSON.');
+      const trimmed = (txt || '').trim();
+      if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) {
+        setErrorMsg('Clipboard does not contain exported ClimbLog JSON.');
         return;
       }
-      const parsed = JSON.parse(txt);
+      const parsed = parseJsonLenient(trimmed);
       const hasEntries =
         Array.isArray(parsed) ||
-        (parsed && (Array.isArray(parsed.entries) || parsed.type === 'finger' || parsed.type === 'climbing'));
+        (parsed &&
+          typeof parsed === 'object' &&
+          (Array.isArray((parsed as Record<string, unknown>).entries) ||
+            (parsed as Record<string, unknown>).type === 'finger' ||
+            (parsed as Record<string, unknown>).type === 'climbing'));
+      const obj = !Array.isArray(parsed) && parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
       const hasHealth =
-        parsed &&
-        !Array.isArray(parsed) &&
-        (parsed.schema === 'climblog-health-v1' ||
-          'daily_health' in parsed ||
-          'days' in parsed ||
-          'data' in parsed ||
-          ('date' in parsed && ('sleep_total_min' in parsed || 'sleep_hours' in parsed || 'hrv_ms' in parsed)));
+        obj &&
+        (obj.schema === 'climblog-health-v1' ||
+          (Array.isArray(obj.daily_health) && obj.daily_health.length > 0) ||
+          (Array.isArray(obj.days) && obj.days.length > 0) ||
+          'data' in obj ||
+          ('date' in obj && ('sleep_total_min' in obj || 'sleep_hours' in obj || 'hrv_ms' in obj || 'rhr_bpm' in obj)));
       if (!hasEntries && !hasHealth) {
         setErrorMsg('Clipboard JSON is missing workout entries or Apple Watch health data.');
         return;
       }
       const prefix = hasEntries ? 'gym-log-clipboard' : 'health-clipboard';
       const fname = `${prefix}-${Date.now()}.json`;
-      const file = new File([txt], fname, { type: 'application/json' });
+      const normalizedTxt = JSON.stringify(parsed);
+      const file = new File([normalizedTxt], fname, { type: 'application/json' });
       const res = await api.uploadFiles([file]);
       setStatusMsg(`Imported from clipboard (${res.uploaded.join(', ')})!`);
       await onSynced();
@@ -136,6 +143,64 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
           ? `Clipboard paste failed: ${e.message}`
           : 'Could not read clipboard. Copy JSON in ClimbLog first.'
       );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCopyBundleForPhone = async () => {
+    setBusy('bundle');
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const bundle = await api.getSyncBundle();
+      await navigator.clipboard.writeText(JSON.stringify(bundle, null, 2));
+      setStatusMsg(
+        `Copied Program + ${bundle.daily_health?.length ?? 0} Watch health days to Clipboard! Open ClimbLog on iPhone → tap Paste.`
+      );
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSaveWatchCheckIn = async () => {
+    const h = wSleepHr.trim() !== '' ? Number(wSleepHr) : null;
+    const m = wSleepMin.trim() !== '' ? Number(wSleepMin) : null;
+    const sleepMin =
+      (h !== null && Number.isFinite(h)) || (m !== null && Number.isFinite(m))
+        ? Math.max(0, Math.round(((Number.isFinite(h) ? h! : 0) * 60 + (Number.isFinite(m) ? m! : 0)) * 10) / 10)
+        : null;
+    const hrvVal = wHrv.trim() !== '' && Number.isFinite(Number(wHrv)) ? Number(wHrv) : null;
+    const rhrVal = wRhr.trim() !== '' && Number.isFinite(Number(wRhr)) ? Number(wRhr) : null;
+    const wtVal = wWeight.trim() !== '' && Number.isFinite(Number(wWeight)) ? Number(wWeight) : null;
+    if (sleepMin === null && hrvVal === null && rhrVal === null && wtVal === null) {
+      setErrorMsg('Enter at least one value (Sleep hr/min, HRV, RHR, or Weight).');
+      return;
+    }
+    setBusy('watch');
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await api.ingestHealth({
+        schema: 'climblog-health-v1',
+        date: wDate,
+        sleep_total_min: sleepMin,
+        sleep_source: 'Watch Check-In',
+        hrv_ms: hrvVal,
+        rhr_bpm: rhrVal,
+        body_mass_kg: wtVal,
+      });
+      setStatusMsg(`Saved Quick Watch Check-In for ${wDate} & updated iPhone sync bundle!`);
+      setWSleepHr('');
+      setWSleepMin('');
+      setWHrv('');
+      setWRhr('');
+      setWWeight('');
+      await onSynced();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -208,11 +273,11 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
           </label>
 
           {/* Action Buttons */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <button
               onClick={() => handleScanInbox(false)}
               disabled={busy !== null}
-              className="flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+              className="flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
             >
               {busy === 'scan' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderSync className="h-4 w-4" />}
               Scan Inbox
@@ -221,20 +286,101 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
             <button
               onClick={handlePasteClipboard}
               disabled={busy !== null}
-              className="flex items-center justify-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
             >
               {busy === 'clipboard' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Copy className="h-4 w-4" />}
               Paste Phone JSON
             </button>
 
             <button
+              onClick={handleCopyBundleForPhone}
+              disabled={busy !== null}
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2.5 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+            >
+              {busy === 'bundle' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Smartphone className="h-4 w-4" />}
+              Copy Bundle for iPhone
+            </button>
+
+            <button
               onClick={handleAppleNotes}
               disabled={busy !== null}
-              className="flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50"
+              className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-50"
             >
               {busy === 'notes' ? <Loader2 className="h-4 w-4 animate-spin" /> : <NotebookPen className="h-4 w-4 text-cyan-400" />}
               Pull Apple Notes
             </button>
+          </div>
+
+          {/* Quick Watch Check-In */}
+          <div className="rounded-xl border border-sky-500/25 bg-slate-900/70 p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-semibold text-sky-300">
+                <Moon className="h-4 w-4" />
+                Quick Watch Check-In (5 sec, no Shortcuts)
+              </span>
+              <span className="text-[11px] text-slate-400">
+                Or drop official Apple Health <code>export.zip</code> above / into iCloud inbox
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-6">
+              <input
+                type="date"
+                value={wDate}
+                onChange={(e) => setWDate(e.target.value)}
+                className="col-span-2 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white sm:col-span-1"
+              />
+              <input
+                type="number"
+                min={0}
+                max={16}
+                placeholder="Sleep hr"
+                value={wSleepHr}
+                onChange={(e) => setWSleepHr(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              />
+              <input
+                type="number"
+                min={0}
+                max={59}
+                placeholder="Sleep min"
+                value={wSleepMin}
+                onChange={(e) => setWSleepMin(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              />
+              <input
+                type="number"
+                step={0.1}
+                placeholder="HRV ms"
+                value={wHrv}
+                onChange={(e) => setWHrv(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              />
+              <input
+                type="number"
+                placeholder="RHR bpm"
+                value={wRhr}
+                onChange={(e) => setWRhr(e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+              />
+              <div className="flex gap-1.5">
+                <input
+                  type="number"
+                  step={0.1}
+                  placeholder="Wt kg"
+                  value={wWeight}
+                  onChange={(e) => setWWeight(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-white"
+                />
+                <button
+                  type="button"
+                  onClick={handleSaveWatchCheckIn}
+                  disabled={busy !== null}
+                  className="shrink-0 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* Local & iCloud Drive Paths */}
@@ -286,21 +432,12 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
               ) : null}
             </div>
 
-            <div className="border-t border-slate-800 pt-2.5 text-[11px] text-slate-300 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-sky-300">Apple Watch → iOS Morning Shortcut JSON</span>
-                <button
-                  onClick={async () => {
-                    await navigator.clipboard.writeText(SHORTCUT_TEMPLATE);
-                    setStatusMsg('Copied Apple Watch Shortcut JSON template to clipboard.');
-                  }}
-                  className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-cyan-300 hover:bg-slate-700"
-                >
-                  Copy Template
-                </button>
-              </div>
+            <div className="border-t border-slate-800 pt-2.5 text-[11px] text-slate-300 space-y-1">
+              <div className="font-semibold text-sky-300">Full Apple Watch Backfill (Anytime, 100% Free)</div>
               <p className="text-slate-400">
-                Save <code>health-YYYY-MM-DD.json</code> into <code>iCloud Drive/training_tracker/inbox</code> from iOS Shortcuts or Health Auto Export to sync Watch Sleep, HRV & RHR automatically to Mac, and sync <code>iphone-sync-bundle.json</code> back to your phone.
+                In iPhone <strong>Apple Health → Profile → Export All Health Data</strong>, save <code>export.zip</code> into{' '}
+                <code>iCloud Drive/training_tracker/inbox</code> (or drop it above) for full Deep/REM/Core sleep stages &amp; workouts. Then click{' '}
+                <strong>Copy Bundle for iPhone</strong> above and tap <strong>Paste</strong> in ClimbLog.
               </p>
             </div>
           </div>

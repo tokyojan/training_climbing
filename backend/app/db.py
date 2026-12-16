@@ -331,7 +331,11 @@ def upsert_daily_health(conn: sqlite3.Connection, rows: Iterable[dict[str, Any]]
         sleep_rem_min = COALESCE(excluded.sleep_rem_min, daily_health.sleep_rem_min),
         sleep_core_min = COALESCE(excluded.sleep_core_min, daily_health.sleep_core_min),
         sleep_awake_min = COALESCE(excluded.sleep_awake_min, daily_health.sleep_awake_min),
-        sleep_score = COALESCE(excluded.sleep_score, daily_health.sleep_score),
+        sleep_score = CASE
+            WHEN excluded.sleep_score IS NOT NULL THEN excluded.sleep_score
+            WHEN excluded.sleep_total_min IS NOT NULL THEN NULL
+            ELSE daily_health.sleep_score
+        END,
         sleep_source = COALESCE(excluded.sleep_source, daily_health.sleep_source),
         bedtime_local = COALESCE(excluded.bedtime_local, daily_health.bedtime_local),
         wake_local = COALESCE(excluded.wake_local, daily_health.wake_local),

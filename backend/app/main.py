@@ -62,6 +62,7 @@ from app.parsers.apple_health import parse_incremental_health_payload
 from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
 from app.sync_service import (
     DEFAULT_ICLOUD_BUNDLE_DISPLAY,
+    build_iphone_bundle_payload,
     ensure_shared_icloud_inbox,
     sanitize_display_path,
     sync_all_sources,
@@ -74,13 +75,17 @@ AUTO_WATCH_INTERVAL_SEC = 10
 logger = logging.getLogger(__name__)
 
 
+def _run_background_sync_once() -> None:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        sync_all_sources(conn, force=False)
+
+
 async def _auto_sync_loop() -> None:
     """Poll shared local & iCloud Drive inbox folders for new iPhone logs or Watch health drops."""
     while True:
         await asyncio.sleep(AUTO_WATCH_INTERVAL_SEC)
         try:
-            with db_session(DEFAULT_DB_PATH) as conn:
-                sync_all_sources(conn, force=False)
+            await asyncio.to_thread(_run_background_sync_once)
         except Exception as exc:
             logger.debug("Auto-sync loop skipped iteration: %s", exc)
 
@@ -273,6 +278,7 @@ def api_create_finger(payload: FingerSessionCreate) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         upsert_finger_sessions(conn, f_rows)
         mark_matching_program_sessions(conn, [entry])
+        write_shared_iphone_bundle(conn)
     return {"saved": len(f_rows), "external_id": f_rows[0]["external_id"]}
 
 
@@ -306,6 +312,7 @@ def api_create_climbing(payload: ClimbingSessionCreate) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         upsert_climbing_sessions(conn, c_rows)
         mark_matching_program_sessions(conn, [entry])
+        write_shared_iphone_bundle(conn)
     return {"saved": len(c_rows), "external_id": c_rows[0]["external_id"]}
 
 
@@ -520,6 +527,13 @@ def api_health_ingest(payload: dict[str, Any]) -> dict[str, Any]:
         set_setting(conn, "last_ingested_at", utc_now_iso())
         write_shared_iphone_bundle(conn)
     return {"health_days_upserted": dc, "workouts_upserted": wc}
+
+
+@app.get("/api/sync/bundle")
+def api_sync_bundle() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        write_shared_iphone_bundle(conn)
+        return build_iphone_bundle_payload(conn)
 
 
 @app.get("/api/sync/status")

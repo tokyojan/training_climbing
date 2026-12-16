@@ -6,6 +6,8 @@ import json
 import logging
 import re
 import sqlite3
+import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,7 @@ from app.parsers.apple_health import (
     ingest_health_xml,
     ingest_health_zip,
     parse_incremental_health_json,
+    parse_incremental_health_payload,
 )
 from app.parsers.climbing_notes import parse_climbing_note_text, schedule_rows_to_program
 from app.parsers.finger_notes import parse_finger_note_text
@@ -84,43 +87,48 @@ def ensure_shared_icloud_inbox(conn: sqlite3.Connection) -> tuple[Path | None, s
     return None, "", False
 
 
-def write_shared_iphone_bundle(conn: sqlite3.Connection) -> bool:
-    """Write combined program + recent Apple Watch health bundle to shared iCloud Drive root."""
+def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Build combined program + recent Apple Watch health bundle for iPhone sync."""
     from app.analytics import compute_health_readiness_series, get_program_payload
 
+    prog = get_program_payload(conn)
+    health = compute_health_readiness_series(conn, limit=45)
+    compact_days = [
+        {
+            "date": r["date"],
+            "sleep_total_min": r.get("sleep_total_min"),
+            "sleep_deep_min": r.get("sleep_deep_min"),
+            "sleep_rem_min": r.get("sleep_rem_min"),
+            "sleep_core_min": r.get("sleep_core_min"),
+            "sleep_awake_min": r.get("sleep_awake_min"),
+            "sleep_score": r.get("sleep_score"),
+            "sleep_source": r.get("sleep_source"),
+            "hrv_ms": r.get("hrv_ms"),
+            "hrv_overnight_ms": r.get("hrv_overnight_ms"),
+            "hrv_effective_ms": r.get("hrv_effective_ms"),
+            "rhr_bpm": r.get("rhr_bpm"),
+            "resp_rate": r.get("resp_rate"),
+            "body_mass_kg": r.get("body_mass_kg"),
+        }
+        for r in health.get("series", [])
+    ]
+    return {
+        "schema": "climblog-bundle-v1",
+        "exported_at": utc_now_iso(),
+        "weeks": prog.get("weeks", []),
+        "daily_health": compact_days,
+    }
+
+
+def write_shared_iphone_bundle(conn: sqlite3.Connection) -> bool:
+    """Write combined program + recent Apple Watch health bundle to shared iCloud Drive root."""
     try:
         resolved_inbox, _, is_active = ensure_shared_icloud_inbox(conn)
         if not is_active or not resolved_inbox:
             return False
         shared_dir = resolved_inbox.parent if resolved_inbox.name == "inbox" else resolved_inbox
         bundle_path = shared_dir / "iphone-sync-bundle.json"
-        prog = get_program_payload(conn)
-        health = compute_health_readiness_series(conn, limit=45)
-        compact_days = [
-            {
-                "date": r["date"],
-                "sleep_total_min": r.get("sleep_total_min"),
-                "sleep_deep_min": r.get("sleep_deep_min"),
-                "sleep_rem_min": r.get("sleep_rem_min"),
-                "sleep_core_min": r.get("sleep_core_min"),
-                "sleep_awake_min": r.get("sleep_awake_min"),
-                "sleep_score": r.get("sleep_score"),
-                "sleep_source": r.get("sleep_source"),
-                "hrv_ms": r.get("hrv_ms"),
-                "hrv_overnight_ms": r.get("hrv_overnight_ms"),
-                "hrv_effective_ms": r.get("hrv_effective_ms"),
-                "rhr_bpm": r.get("rhr_bpm"),
-                "resp_rate": r.get("resp_rate"),
-                "body_mass_kg": r.get("body_mass_kg"),
-            }
-            for r in health.get("series", [])
-        ]
-        payload = {
-            "schema": "climblog-bundle-v1",
-            "exported_at": utc_now_iso(),
-            "weeks": prog.get("weeks", []),
-            "daily_health": compact_days,
-        }
+        payload = build_iphone_bundle_payload(conn)
         bundle_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return True
     except OSError:
@@ -150,7 +158,7 @@ def _is_program_bundle_only(parsed_json: Any) -> bool:
 
 def _try_parse_json_lenient(raw_txt: str) -> Any | None:
     txt = raw_txt.strip()
-    if txt.startswith("{{") and txt.endswith("}}"):
+    while txt.startswith("{{") and txt.endswith("}}"):
         txt = txt[1:-1].strip()
     if not txt or txt[0] not in ("{", "["):
         return None
@@ -239,6 +247,22 @@ def _ensure_v3_migration(conn: sqlite3.Connection) -> tuple[bool, bool]:
     return True, True
 
 
+def _trigger_icloud_stub_downloads(folder: Path) -> None:
+    """Trigger macOS iCloud Drive download for undownloaded .*.icloud placeholder files."""
+    if not Path("/usr/bin/brctl").exists() or not folder.is_dir():
+        return
+    try:
+        for p in folder.iterdir():
+            if p.name.startswith(".") and p.name.endswith(".icloud") and len(p.name) > 8:
+                target = folder / p.name[1:-7]
+                try:
+                    subprocess.run(["/usr/bin/brctl", "download", str(target)], timeout=2, check=False, capture_output=True)
+                except Exception:
+                    pass
+    except OSError:
+        pass
+
+
 def sync_all_sources(
     conn: sqlite3.Connection,
     project_root: Path = PROJECT_ROOT,
@@ -252,6 +276,7 @@ def sync_all_sources(
     if inbox_dir == INBOX_DIR:
         resolved_icloud, _, icloud_ok = ensure_shared_icloud_inbox(conn)
         if icloud_ok and resolved_icloud:
+            _trigger_icloud_stub_downloads(resolved_icloud)
             candidate_dirs.append(resolved_icloud)
     else:
         extra_dir_str = get_setting(conn, "icloud_inbox_dir", "").strip()
@@ -324,26 +349,28 @@ def sync_all_sources(
                     raise ValueError(f"Invalid JSON syntax in {p.name}")
                 if _is_program_bundle_only(parsed_json):
                     summary = "skipped shared phone bundle"
-                elif _is_workout_pwa_json(parsed_json):
-                    f_rows, c_rows = parse_pwa_payload(parsed_json)
-                    fc = upsert_finger_sessions(conn, f_rows)
-                    cc = upsert_climbing_sessions(conn, c_rows)
-                    entries = parsed_json["entries"] if isinstance(parsed_json, dict) and "entries" in parsed_json else (
-                        parsed_json if isinstance(parsed_json, list) else [parsed_json]
-                    )
-                    mark_matching_program_sessions(conn, entries)
-                    totals["finger_upserted"] += fc
-                    totals["climbing_upserted"] += cc
-                    summary = f"pwa_finger={fc}, pwa_climbing={cc}"
-                elif _is_health_json(parsed_json):
-                    d_rows, w_rows = parse_incremental_health_json(p)
-                    dc = upsert_daily_health(conn, d_rows)
-                    wc = upsert_watch_workouts(conn, w_rows)
-                    totals["health_days_upserted"] += dc
-                    totals["workouts_upserted"] += wc
-                    summary = f"health_days={dc}, workouts={wc}"
                 else:
-                    summary = "ignored unrecognized json"
+                    summary_parts: list[str] = []
+                    if _is_workout_pwa_json(parsed_json):
+                        f_rows, c_rows = parse_pwa_payload(parsed_json)
+                        fc = upsert_finger_sessions(conn, f_rows)
+                        cc = upsert_climbing_sessions(conn, c_rows)
+                        entries = parsed_json["entries"] if isinstance(parsed_json, dict) and "entries" in parsed_json else (
+                            parsed_json if isinstance(parsed_json, list) else [parsed_json]
+                        )
+                        mark_matching_program_sessions(conn, entries)
+                        totals["finger_upserted"] += fc
+                        totals["climbing_upserted"] += cc
+                        summary_parts.append(f"pwa_finger={fc}, pwa_climbing={cc}")
+                    if _is_health_json(parsed_json):
+                        d_rows, w_rows = parse_incremental_health_payload(parsed_json)
+                        dc = upsert_daily_health(conn, d_rows)
+                        wc = upsert_watch_workouts(conn, w_rows)
+                        totals["health_days_upserted"] += dc
+                        totals["workouts_upserted"] += wc
+                        if dc > 0 or wc > 0 or not summary_parts:
+                            summary_parts.append(f"health_days={dc}, workouts={wc}")
+                    summary = "; ".join(summary_parts) if summary_parts else "ignored unrecognized json"
 
             elif suffix in (".textclipping", ".txt", ".md"):
                 txt = extract_text_from_file(p)
@@ -357,7 +384,11 @@ def sync_all_sources(
                     summary = f"climbing={c['climbing']}, finger={c['finger']}, schedule={c['schedule']}"
 
             elif suffix == ".zip":
-                d_rows, w_rows = ingest_health_zip(p)
+                try:
+                    d_rows, w_rows = ingest_health_zip(p)
+                except (zipfile.BadZipFile, EOFError) as exc:
+                    logger.info("Deferring %s until copy/download completes: %s", p.name, exc)
+                    continue
                 dc = upsert_daily_health(conn, d_rows)
                 wc = upsert_watch_workouts(conn, w_rows)
                 totals["health_days_upserted"] += dc

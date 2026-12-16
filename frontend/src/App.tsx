@@ -209,6 +209,7 @@ export const App: React.FC = () => {
                 data={dashboard}
                 onGoToCoach={() => setTab('coach')}
                 onGoToProgram={() => setTab('program')}
+                onRefresh={() => refreshAll(true)}
               />
             )}
             {tab === 'program' && (

@@ -16,7 +16,7 @@ from app.ai_coach import (
     undo_last_program_revision,
 )
 from app.analytics import compute_health_readiness_series, enrich_finger_sessions, get_dashboard_payload
-from app.db import DEFAULT_DB_PATH, PROJECT_ROOT, db_session, init_db, upsert_climbing_sessions, upsert_finger_sessions
+from app.db import DEFAULT_DB_PATH, PROJECT_ROOT, db_session, init_db, upsert_climbing_sessions, upsert_daily_health, upsert_finger_sessions
 from app.main import app
 from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
 from app.sync_service import sync_all_sources
@@ -252,13 +252,52 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
             "body_mass_kg": "68,2",
         }
         (shortcut_inbox / "health-2026-12-16.json").write_text(json.dumps(shortcut_payload), encoding="utf-8")
-        # Also verify .txt extension + accidental {{ ... }} double braces + missing morning RHR value from iOS Shortcuts
-        txt_double_brace = '{{"schema": "climblog-health-v1", "date": "2026-12-17", "sleep_total_min": 440, "hrv_ms": 63, "rhr_bpm": }}'
+        # Also verify .txt extension + arbitrary nested {{{{ ... }}}} braces + missing morning RHR value
+        txt_double_brace = '{{{{ "schema": "climblog-health-v1", "date": "2026-12-17", "sleep_total_min": 440, "hrv_ms": 63, "rhr_bpm": }}}}'
         (shortcut_inbox / "health-2026-12-17.txt").write_text(txt_double_brace, encoding="utf-8")
+
+        # Verify combined gym-log JSON carrying BOTH workouts + Quick Watch Check-In daily_health
+        combined_payload = {
+            "schema": "climblog-pwa-v3",
+            "entries": [
+                {
+                    "id": "v4-combined-climb",
+                    "type": "climbing",
+                    "date": "2026-12-18",
+                    "session_type": "Strength",
+                    "drill_type": "limit_bouldering",
+                    "rope_mode": "Bouldering",
+                    "rpe": 8,
+                    "peak_pump": 3,
+                    "feeling_strong": 5,
+                    "sleep_ok": True,
+                    "notes": "Combined workout + Watch check-in",
+                }
+            ],
+            "daily_health": [
+                {
+                    "schema": "climblog-health-v1",
+                    "date": "2026-12-18",
+                    "sleep_hours": 7,
+                    "sleep_minutes": 15,
+                    "hrv_ms": 65,
+                    "rhr_bpm": 50,
+                    "body_mass_kg": 70.2,
+                }
+            ],
+        }
+        (shortcut_inbox / "gym-log-2026-12-18.json").write_text(json.dumps(combined_payload), encoding="utf-8")
+
         sync_health_res = sync_all_sources(conn, project_root=PROJECT_ROOT, inbox_dir=shortcut_inbox)
-        assert sync_health_res["health_days_upserted"] == 2
+        assert sync_health_res["health_days_upserted"] == 3
+        assert sync_health_res["climbing_upserted"] >= 1
         h_row_17 = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-17'").fetchone()
         assert h_row_17 is not None and h_row_17["sleep_total_min"] == 440.0 and h_row_17["hrv_ms"] == 63.0 and h_row_17["rhr_bpm"] is None
+        h_row_18 = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-18'").fetchone()
+        assert h_row_18 is not None
+        assert h_row_18["sleep_total_min"] == 435.0
+        assert h_row_18["hrv_ms"] == 65.0
+        assert h_row_18["rhr_bpm"] == 50.0
         h_row = conn.execute("SELECT * FROM daily_health WHERE date = '2026-12-16'").fetchone()
         assert h_row is not None
         assert h_row["sleep_total_min"] == 450.0
@@ -266,6 +305,14 @@ def test_real_workspace_v3_ingestion_and_program(tmp_path: Path) -> None:
         assert h_row["rhr_bpm"] == 48.0
         h_series = compute_health_readiness_series(conn, limit=None)
         assert any(x["date"] == "2026-12-16" and x["sleep_score"] is not None for x in h_series["series"])
+        h18_series = next((x for x in h_series["series"] if x["date"] == "2026-12-18"), None)
+        assert h18_series is not None and h18_series["sleep_score"] is not None
+
+        # Verify upsert_daily_health resets manual score when real sleep_total_min is later supplied
+        upsert_daily_health(conn, [{"date": "2026-12-19", "sleep_total_min": None, "sleep_deep_min": None, "sleep_rem_min": None, "sleep_core_min": None, "sleep_awake_min": None, "sleep_score": 82, "sleep_source": "manual", "bedtime_local": None, "wake_local": None, "timezone": None, "hrv_ms": None, "hrv_overnight_ms": None, "rhr_bpm": None, "resp_rate": None, "body_mass_kg": None, "body_fat_pct": None, "lean_mass_kg": None}])
+        upsert_daily_health(conn, [{"date": "2026-12-19", "sleep_total_min": 460.0, "sleep_deep_min": None, "sleep_rem_min": None, "sleep_core_min": None, "sleep_awake_min": None, "sleep_score": None, "sleep_source": "Watch Check-In", "bedtime_local": None, "wake_local": None, "timezone": None, "hrv_ms": 60.0, "hrv_overnight_ms": None, "rhr_bpm": 51.0, "resp_rate": None, "body_mass_kg": None, "body_fat_pct": None, "lean_mass_kg": None}])
+        h19 = conn.execute("SELECT sleep_total_min, sleep_score FROM daily_health WHERE date = '2026-12-19'").fetchone()
+        assert h19["sleep_total_min"] == 460.0 and h19["sleep_score"] is None
 
         # 8. Verify Program Adaptation preview -> apply -> undo
         preview = asyncio.run(propose_program_adaptation(conn, model_key="carbon_high", athlete_note="", use_rule_fallback=True))
@@ -310,6 +357,22 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         assert r_stream.status_code == 200
         assert "text/event-stream" in r_stream.headers.get("content-type", "")
         assert "data:" in r_stream.text
+
+        r_bundle = client.get("/api/sync/bundle")
+        assert r_bundle.status_code == 200
+        bundle = r_bundle.json()
+        assert bundle["schema"] == "climblog-bundle-v1"
+        assert isinstance(bundle["weeks"], list) and len(bundle["weeks"]) >= 1
+        assert isinstance(bundle["daily_health"], list)
+
+        r_ingest = client.post(
+            "/api/health/ingest",
+            json={"schema": "climblog-health-v1", "date": "2099-01-01", "sleep_hours": 7, "sleep_minutes": 40, "hrv_ms": 58, "rhr_bpm": 52},
+        )
+        assert r_ingest.status_code == 200
+        assert r_ingest.json()["health_days_upserted"] == 1
+        with db_session(DEFAULT_DB_PATH) as clean_conn:
+            clean_conn.execute("DELETE FROM daily_health WHERE date = '2099-01-01'")
 
         assert DEFAULT_DB_PATH.exists()
 
@@ -382,7 +445,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v7" in docs_sw
+    assert "climblog-pwa-v8" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html

@@ -221,7 +221,29 @@ export const api = {
     ),
 
   runSync: (force = false) =>
-    requestJson<Record<string, unknown>>(`/api/sync?force=${force}`, { method: 'POST' }),
+    requestJson<{
+      files_processed: number;
+      climbing_upserted: number;
+      finger_upserted: number;
+      health_days_upserted?: number;
+      workouts_upserted?: number;
+      errors?: string[];
+    }>(`/api/sync?force=${force}`, { method: 'POST' }),
+
+  ingestHealth: (payload: Record<string, unknown>) =>
+    requestJson<{ health_days_upserted: number; workouts_upserted: number }>('/api/health/ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getSyncBundle: () =>
+    requestJson<{
+      schema: string;
+      exported_at: string;
+      weeks: ProgramWeek[];
+      daily_health: DailyHealthRow[];
+    }>('/api/sync/bundle'),
 
   syncAppleNotes: () =>
     requestJson<{

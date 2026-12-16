@@ -66,7 +66,13 @@ export type OfflineEntry = OfflineFingerEntry | OfflineClimbingEntry;
 
 const STORAGE_KEY = 'climblog_offline_entries_v3';
 const OFFLINE_HEALTH_KEY = 'climblog_offline_health_v1';
+const OFFLINE_MANUAL_HEALTH_KEY = 'climblog_manual_health_v1';
 const LAST_VENUE_KEY = 'climblog_last_venues_v1';
+
+export interface ManualHealthRecord extends DailyHealthRow {
+  synced?: boolean;
+  updated_at?: string;
+}
 const IDB_NAME = 'climblog_idb_v1';
 const IDB_STORE = 'kv';
 
@@ -198,12 +204,20 @@ export function markAllSynced(): OfflineEntry[] {
   return next;
 }
 
-export function buildExportPayloadJson(entries: OfflineEntry[]): string {
+export function buildExportPayloadJson(
+  entries: OfflineEntry[],
+  manualHealthMap?: Record<string, ManualHealthRecord>
+): string {
+  const healthMap = manualHealthMap ?? loadManualHealthDays();
+  const dailyHealth = Object.values(healthMap)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map(({ synced: _s, updated_at: _u, ...rest }) => rest);
   return JSON.stringify(
     {
       schema: 'climblog-pwa-v3',
       exported_at: new Date().toISOString(),
       entries,
+      daily_health: dailyHealth,
     },
     null,
     2
@@ -211,7 +225,8 @@ export function buildExportPayloadJson(entries: OfflineEntry[]): string {
 }
 
 export async function exportAndShareEntries(
-  entries: OfflineEntry[]
+  entries: OfflineEntry[],
+  manualHealthMap?: Record<string, ManualHealthRecord>
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const now = new Date();
   const offsetMs = now.getTimezoneOffset() * 60000;
@@ -219,7 +234,7 @@ export async function exportAndShareEntries(
   const today = local.toISOString().slice(0, 10);
   const hhmmss = local.toISOString().slice(11, 19).replace(/:/g, '');
   const filename = `gym-log-${today}-${hhmmss}.json`;
-  const payload = buildExportPayloadJson(entries);
+  const payload = buildExportPayloadJson(entries, manualHealthMap);
 
   const file = new File([payload], filename, { type: 'application/json' });
 
@@ -294,7 +309,10 @@ function normalizeHealthRow(raw: Record<string, unknown>): DailyHealthRow | null
   let sleepTotal = flexFloat(raw.sleep_total_min);
   if (sleepTotal === null) {
     const hrs = flexFloat(raw.sleep_hours);
-    if (hrs !== null) sleepTotal = Math.round(hrs * 60 * 10) / 10;
+    const mins = flexFloat(raw.sleep_minutes ?? raw.sleep_min);
+    if (hrs !== null || mins !== null) {
+      sleepTotal = Math.round(((hrs ?? 0) * 60 + (mins ?? 0)) * 10) / 10;
+    }
   }
   const minsOrHrs = (mk: string, hk: string) => {
     const m = flexFloat(raw[mk]);
@@ -313,7 +331,7 @@ function normalizeHealthRow(raw: Record<string, unknown>): DailyHealthRow | null
     sleep_core_min: minsOrHrs('sleep_core_min', 'sleep_core_hours'),
     sleep_awake_min: minsOrHrs('sleep_awake_min', 'sleep_awake_hours'),
     sleep_score: flexFloat(raw.sleep_score),
-    sleep_source: String(raw.sleep_source || 'Apple Watch Shortcut'),
+    sleep_source: String(raw.sleep_source || 'Watch Check-In'),
     bedtime_local: typeof raw.bedtime_local === 'string' ? raw.bedtime_local : null,
     wake_local: typeof raw.wake_local === 'string' ? raw.wake_local : null,
     hrv_ms: hrvMs,
@@ -453,23 +471,127 @@ export function saveOfflineHealthDays(days: DailyHealthRow[]): Record<string, Da
   return trimmed;
 }
 
-export async function initPersistentHealth(): Promise<Record<string, DailyHealthRow> | null> {
+export function loadManualHealthDays(): Record<string, ManualHealthRecord> {
+  try {
+    const raw = localStorage.getItem(OFFLINE_MANUAL_HEALTH_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, ManualHealthRecord>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveManualHealthMap(map: Record<string, ManualHealthRecord>): void {
+  localStorage.setItem(OFFLINE_MANUAL_HEALTH_KEY, JSON.stringify(map));
+  void idbSet(OFFLINE_MANUAL_HEALTH_KEY, map);
+}
+
+export function recordManualHealthDay(
+  input: {
+    date: string;
+    sleep_total_min?: number | null;
+    sleep_score?: number | null;
+    hrv_ms?: number | null;
+    rhr_bpm?: number | null;
+    body_mass_kg?: number | null;
+  },
+  synced = false
+): {
+  healthMap: Record<string, DailyHealthRow>;
+  manualMap: Record<string, ManualHealthRecord>;
+  row: ManualHealthRecord;
+} {
+  const dateStr = input.date.trim().slice(0, 10);
+  const existingHealth = loadOfflineHealth()[dateStr];
+  const merged: ManualHealthRecord = {
+    date: dateStr,
+    sleep_total_min: input.sleep_total_min ?? existingHealth?.sleep_total_min ?? null,
+    sleep_deep_min: existingHealth?.sleep_deep_min ?? null,
+    sleep_rem_min: existingHealth?.sleep_rem_min ?? null,
+    sleep_core_min: existingHealth?.sleep_core_min ?? null,
+    sleep_awake_min: existingHealth?.sleep_awake_min ?? null,
+    sleep_score: input.sleep_score ?? (input.sleep_total_min != null ? null : existingHealth?.sleep_score ?? null),
+    sleep_source: 'Watch Check-In',
+    bedtime_local: existingHealth?.bedtime_local ?? null,
+    wake_local: existingHealth?.wake_local ?? null,
+    hrv_ms: input.hrv_ms ?? existingHealth?.hrv_ms ?? null,
+    hrv_overnight_ms: existingHealth?.hrv_overnight_ms ?? null,
+    hrv_effective_ms: input.hrv_ms ?? existingHealth?.hrv_overnight_ms ?? existingHealth?.hrv_ms ?? null,
+    hrv_60d_avg: existingHealth?.hrv_60d_avg ?? null,
+    hrv_60d_low: existingHealth?.hrv_60d_low ?? null,
+    hrv_60d_high: existingHealth?.hrv_60d_high ?? null,
+    rhr_bpm: input.rhr_bpm ?? existingHealth?.rhr_bpm ?? null,
+    rhr_60d_avg: existingHealth?.rhr_60d_avg ?? null,
+    rhr_60d_low: existingHealth?.rhr_60d_low ?? null,
+    rhr_60d_high: existingHealth?.rhr_60d_high ?? null,
+    resp_rate: existingHealth?.resp_rate ?? null,
+    body_mass_kg: input.body_mass_kg ?? existingHealth?.body_mass_kg ?? null,
+    body_fat_pct: existingHealth?.body_fat_pct ?? null,
+    lean_mass_kg: existingHealth?.lean_mass_kg ?? null,
+    readiness_score: existingHealth?.readiness_score ?? null,
+    synced,
+    updated_at: new Date().toISOString(),
+  };
+  merged.sleep_score = computeClientSleepScore(merged);
+
+  const manualMap = { ...loadManualHealthDays(), [dateStr]: merged };
+  const sortedKeys = Object.keys(manualMap).sort().slice(-120);
+  const trimmedManual: Record<string, ManualHealthRecord> = {};
+  for (const k of sortedKeys) trimmedManual[k] = manualMap[k];
+  saveManualHealthMap(trimmedManual);
+
+  const healthMap = saveOfflineHealthDays([merged]);
+  return { healthMap, manualMap: trimmedManual, row: merged };
+}
+
+export function markAllManualHealthSynced(): Record<string, ManualHealthRecord> {
+  const cur = loadManualHealthDays();
+  const next: Record<string, ManualHealthRecord> = {};
+  for (const [k, v] of Object.entries(cur)) {
+    next[k] = { ...v, synced: true };
+  }
+  saveManualHealthMap(next);
+  return next;
+}
+
+export async function initPersistentHealth(): Promise<{
+  health: Record<string, DailyHealthRow> | null;
+  manual: Record<string, ManualHealthRecord> | null;
+}> {
+  let restoredHealth: Record<string, DailyHealthRow> | null = null;
+  let restoredManual: Record<string, ManualHealthRecord> | null = null;
+
   const current = loadOfflineHealth();
   if (Object.keys(current).length === 0) {
     const backedUp = await idbGet<Record<string, DailyHealthRow>>(OFFLINE_HEALTH_KEY);
     if (backedUp && typeof backedUp === 'object' && Object.keys(backedUp).length > 0) {
       localStorage.setItem(OFFLINE_HEALTH_KEY, JSON.stringify(backedUp));
-      return backedUp;
+      restoredHealth = backedUp;
     }
   } else {
     void idbSet(OFFLINE_HEALTH_KEY, current);
   }
-  return null;
+
+  const curManual = loadManualHealthDays();
+  if (Object.keys(curManual).length === 0) {
+    const backedManual = await idbGet<Record<string, ManualHealthRecord>>(OFFLINE_MANUAL_HEALTH_KEY);
+    if (backedManual && typeof backedManual === 'object' && Object.keys(backedManual).length > 0) {
+      localStorage.setItem(OFFLINE_MANUAL_HEALTH_KEY, JSON.stringify(backedManual));
+      restoredManual = backedManual;
+    }
+  } else {
+    void idbSet(OFFLINE_MANUAL_HEALTH_KEY, curManual);
+  }
+
+  return { health: restoredHealth, manual: restoredManual };
 }
 
 export function parseJsonLenient(raw: string): unknown {
   let txt = raw.trim();
-  if (txt.startsWith('{{') && txt.endsWith('}}')) {
+  while (txt.startsWith('{{') && txt.endsWith('}}')) {
     txt = txt.slice(1, -1).trim();
   }
   txt = txt.replace(/"([A-Za-z0-9_]+)"\s*:\s*(?=[,}])/g, '"$1": null');
