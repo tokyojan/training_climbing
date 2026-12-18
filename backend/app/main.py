@@ -60,7 +60,8 @@ from app.knowledge_base import (
     TRAINING_PRINCIPLES,
 )
 from app.parsers.apple_health import parse_incremental_health_payload
-from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
+from app.parsers.climbing_notes import format_week_date_range, resolve_week_start_date
+from app.parsers.pwa_json import apply_pwa_deletions, mark_matching_program_sessions, parse_pwa_payload
 from app.sync_service import (
     DEFAULT_ICLOUD_BUNDLE_DISPLAY,
     _retroactively_backfill_watch_on_sessions,
@@ -218,8 +219,8 @@ class ProgramWeekUpdateRequest(BaseModel):
     date_range: str | None = None
     start_date: str | None = None
     phase_label: str | None = None
-    is_deload: int = 0
-    week_notes: str = ""
+    is_deload: int | None = None
+    week_notes: str | None = None
 
 
 class ProgramAdaptRequest(BaseModel):
@@ -280,6 +281,10 @@ def api_create_finger(payload: FingerSessionCreate) -> dict[str, Any]:
     entry["type"] = "finger"
     f_rows, _ = parse_pwa_payload([entry])
     with db_session(DEFAULT_DB_PATH) as conn:
+        conn.execute(
+            "DELETE FROM deleted_pwa_sessions WHERE external_id IN (?, ?)",
+            (f_rows[0]["external_id"], str(entry["id"])),
+        )
         upsert_finger_sessions(conn, f_rows)
         mark_matching_program_sessions(conn, [entry])
         _retroactively_backfill_watch_on_sessions(conn)
@@ -315,11 +320,23 @@ def api_create_climbing(payload: ClimbingSessionCreate) -> dict[str, Any]:
     entry["type"] = "climbing"
     _, c_rows = parse_pwa_payload([entry])
     with db_session(DEFAULT_DB_PATH) as conn:
+        conn.execute(
+            "DELETE FROM deleted_pwa_sessions WHERE external_id IN (?, ?)",
+            (c_rows[0]["external_id"], str(entry["id"])),
+        )
         upsert_climbing_sessions(conn, c_rows)
         mark_matching_program_sessions(conn, [entry])
         _retroactively_backfill_watch_on_sessions(conn)
         write_shared_iphone_bundle(conn)
     return {"saved": len(c_rows), "external_id": c_rows[0]["external_id"]}
+
+
+@app.delete("/api/pwa-entry/{entry_id}")
+def api_delete_pwa_entry(entry_id: str) -> dict[str, int]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        res = apply_pwa_deletions(conn, [{"id": entry_id, "deleted_at": utc_now_iso()}])
+        write_shared_iphone_bundle(conn)
+        return res
 
 
 @app.get("/api/program")
@@ -351,18 +368,48 @@ def api_update_program_session(session_id: str, req: ProgramSessionUpdateRequest
 def api_upsert_program_week(req: ProgramWeekUpdateRequest) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         existing = conn.execute("SELECT * FROM program_weeks WHERE week_code = ?", (req.week_code,)).fetchone()
+        try:
+            resolved_start_date = resolve_week_start_date(
+                req.week_code,
+                req.start_date,
+                existing["start_date"] if existing else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        resolved_notes = (
+            req.week_notes
+            if req.week_notes is not None
+            else (existing["week_notes"] if existing and existing["week_notes"] is not None else "")
+        )
+        resolved_deload = (
+            int(req.is_deload)
+            if req.is_deload is not None
+            else (int(existing["is_deload"]) if existing and existing["is_deload"] is not None else 0)
+        )
+        resolved_date_range = (
+            req.date_range
+            if (req.date_range is not None and req.date_range.strip())
+            else (existing["date_range"] if existing and existing["date_range"] else format_week_date_range(resolved_start_date))
+        )
+        resolved_phase = (
+            req.phase_label
+            if (req.phase_label is not None and req.phase_label.strip())
+            else (existing["phase_label"] if existing and existing["phase_label"] else "Training Block")
+        )
         row = {
             "week_code": req.week_code,
-            "date_range": req.date_range or (existing["date_range"] if existing else req.week_code),
-            "start_date": req.start_date or (existing["start_date"] if existing else "2026-12-14"),
-            "phase_label": req.phase_label or (existing["phase_label"] if existing else "Training Block"),
-            "is_deload": req.is_deload,
-            "week_notes": req.week_notes,
+            "date_range": resolved_date_range,
+            "start_date": resolved_start_date,
+            "phase_label": resolved_phase,
+            "is_deload": resolved_deload,
+            "week_notes": resolved_notes,
             "updated_by": "user",
             "updated_at": utc_now_iso(),
         }
         upsert_program_weeks(conn, [row])
-        conn.execute("UPDATE program_sessions SET is_deload = ? WHERE week_code = ?", (req.is_deload, req.week_code))
+        if req.is_deload is not None:
+            conn.execute("UPDATE program_sessions SET is_deload = ? WHERE week_code = ?", (resolved_deload, req.week_code))
         write_shared_iphone_bundle(conn)
         return row
 

@@ -39,7 +39,12 @@ from app.parsers.apple_health import (
 )
 from app.parsers.climbing_notes import parse_climbing_note_text, schedule_rows_to_program
 from app.parsers.finger_notes import parse_finger_note_text
-from app.parsers.pwa_json import mark_matching_program_sessions, parse_pwa_payload
+from app.parsers.pwa_json import (
+    apply_pwa_deletions,
+    filter_out_tombstoned_pwa_rows,
+    mark_matching_program_sessions,
+    parse_pwa_payload,
+)
 from app.parsers.textclipping import extract_text_from_file, pull_apple_note_macos
 
 logger = logging.getLogger(__name__)
@@ -137,7 +142,7 @@ def write_shared_iphone_bundle(conn: sqlite3.Connection) -> bool:
 
 def _is_workout_pwa_json(parsed_json: Any) -> bool:
     if isinstance(parsed_json, dict):
-        if "entries" in parsed_json:
+        if "entries" in parsed_json or "deleted_ids" in parsed_json or "deleted_entries" in parsed_json:
             return True
         if parsed_json.get("type") in ("finger", "climbing"):
             return True
@@ -353,15 +358,19 @@ def sync_all_sources(
                 if p.is_file() and not p.name.startswith("."):
                     files_to_check.append(p)
 
-    def sort_key(p: Path) -> tuple[int, str]:
+    def sort_key(p: Path) -> tuple[int, float, str]:
         nm = p.name.lower()
         if "climbing" in nm:
-            return (0, nm)
+            return (0, 0.0, nm)
         if "finger" in nm:
-            return (1, nm)
+            return (1, 0.0, nm)
         if nm.endswith(".json"):
-            return (2, nm)
-        return (3, nm)
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            return (2, mtime, nm)
+        return (3, 0.0, nm)
 
     files_to_check.sort(key=sort_key)
 
@@ -370,6 +379,8 @@ def sync_all_sources(
         "files_skipped": 0,
         "climbing_upserted": 0,
         "finger_upserted": 0,
+        "climbing_deleted": 0,
+        "finger_deleted": 0,
         "health_days_upserted": 0,
         "workouts_upserted": 0,
         "schedule_upserted": 0,
@@ -402,16 +413,28 @@ def sync_all_sources(
                 else:
                     summary_parts: list[str] = []
                     if _is_workout_pwa_json(parsed_json):
+                        del_res = apply_pwa_deletions(conn, parsed_json)
                         f_rows, c_rows = parse_pwa_payload(parsed_json)
+                        raw_entries = parsed_json.get("entries") if isinstance(parsed_json, dict) and "entries" in parsed_json else (
+                            parsed_json if isinstance(parsed_json, list) else (
+                                [parsed_json] if isinstance(parsed_json, dict) and "type" in parsed_json else []
+                            )
+                        )
+                        entries = [x for x in (raw_entries or []) if isinstance(x, dict)]
+                        f_rows, c_rows, active_entries = filter_out_tombstoned_pwa_rows(
+                            conn, f_rows, c_rows, entries
+                        )
                         fc = upsert_finger_sessions(conn, f_rows)
                         cc = upsert_climbing_sessions(conn, c_rows)
-                        entries = parsed_json["entries"] if isinstance(parsed_json, dict) and "entries" in parsed_json else (
-                            parsed_json if isinstance(parsed_json, list) else [parsed_json]
-                        )
-                        mark_matching_program_sessions(conn, entries)
+                        mark_matching_program_sessions(conn, active_entries)
                         totals["finger_upserted"] += fc
                         totals["climbing_upserted"] += cc
-                        summary_parts.append(f"pwa_finger={fc}, pwa_climbing={cc}")
+                        totals["finger_deleted"] += del_res["finger_deleted"]
+                        totals["climbing_deleted"] += del_res["climbing_deleted"]
+                        msg = f"pwa_finger={fc}, pwa_climbing={cc}"
+                        if del_res["finger_deleted"] or del_res["climbing_deleted"]:
+                            msg += f", deleted_f={del_res['finger_deleted']}, deleted_c={del_res['climbing_deleted']}"
+                        summary_parts.append(msg)
                     if _is_health_json(parsed_json):
                         d_rows, w_rows = parse_incremental_health_payload(parsed_json)
                         dc = upsert_daily_health(conn, d_rows)

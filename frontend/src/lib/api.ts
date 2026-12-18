@@ -160,6 +160,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  deletePwaEntry: (entryId: string) =>
+    requestJson<{ finger_deleted: number; climbing_deleted: number }>(
+      `/api/pwa-entry/${encodeURIComponent(entryId)}`,
+      { method: 'DELETE' }
+    ),
+
   getProgram: (date?: string) =>
     requestJson<ProgramPayload>(date ? `/api/program?date=${encodeURIComponent(date)}` : '/api/program'),
 
@@ -175,7 +181,7 @@ export const api = {
     date_range?: string;
     start_date?: string;
     phase_label?: string;
-    is_deload: number;
+    is_deload?: number;
     week_notes?: string;
   }) =>
     requestJson<ProgramWeek>('/api/program/week', {

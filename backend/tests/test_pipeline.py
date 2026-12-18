@@ -703,6 +703,8 @@ def test_privacy_and_security_hardening() -> None:
     roots = [
         PROJECT_ROOT / "backend",
         PROJECT_ROOT / "frontend" / "src",
+        PROJECT_ROOT / "frontend" / "tests",
+        PROJECT_ROOT / "frontend" / "scripts",
         PROJECT_ROOT / "docs",
         PROJECT_ROOT / "README.md",
         PROJECT_ROOT / "start.sh",
@@ -722,8 +724,180 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v9" in docs_sw
+    assert "climblog-pwa-v10" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html
     assert "apple-touch-icon.png" in docs_html
+
+
+def test_code_review_regressions(tmp_path: Path) -> None:
+    import os
+    from datetime import date as dt_date
+
+    # 1. Verify week deload toggle preserves notes and derives start_date from week_code
+    test_wk = "wk2705"
+    expected_mon = dt_date.fromisocalendar(2027, 5, 1).isoformat()
+    with TestClient(app) as client:
+        try:
+            r_create = client.post(
+                "/api/program/week",
+                json={
+                    "week_code": test_wk,
+                    "phase_label": "Build Block",
+                    "week_notes": "Keep volume controlled",
+                },
+            )
+            assert r_create.status_code == 200
+            created = r_create.json()
+            assert created["start_date"] == expected_mon
+            assert created["week_notes"] == "Keep volume controlled"
+
+            # Toggle deload on without sending week_notes -> must preserve existing notes & start_date
+            r_toggle = client.post(
+                "/api/program/week",
+                json={"week_code": test_wk, "is_deload": 1},
+            )
+            assert r_toggle.status_code == 200
+            toggled = r_toggle.json()
+            assert toggled["is_deload"] == 1
+            assert toggled["week_notes"] == "Keep volume controlled"
+            assert toggled["start_date"] == expected_mon
+
+            # Explicit empty string clears notes while preserving deload flag
+            r_clear = client.post(
+                "/api/program/week",
+                json={"week_code": test_wk, "week_notes": ""},
+            )
+            assert r_clear.status_code == 200
+            cleared = r_clear.json()
+            assert cleared["is_deload"] == 1
+            assert cleared["week_notes"] == ""
+
+            # Invalid week_code without start_date rejects cleanly with 400
+            r_bad = client.post(
+                "/api/program/week",
+                json={"week_code": "not-a-week", "is_deload": 0},
+            )
+            assert r_bad.status_code == 400
+
+            # Direct DELETE /api/pwa-entry/{id} deletes row and leaves tombstone
+            r_post_climb = client.post(
+                "/api/climbing",
+                json={
+                    "id": "reg-direct-c1",
+                    "date": "2099-02-02",
+                    "session_type": "Strength",
+                    "drill_type": "limit_bouldering",
+                    "rope_mode": "Bouldering",
+                    "rpe": 8,
+                    "peak_pump": 3,
+                    "feeling_strong": 4,
+                    "notes": "Direct API test",
+                },
+            )
+            assert r_post_climb.status_code == 200
+            r_del = client.delete("/api/pwa-entry/reg-direct-c1")
+            assert r_del.status_code == 200
+            assert r_del.json()["climbing_deleted"] == 1
+            with db_session(DEFAULT_DB_PATH) as check_conn:
+                assert (
+                    check_conn.execute(
+                        "SELECT 1 FROM climbing_sessions WHERE external_id = 'pwa-reg-direct-c1'"
+                    ).fetchone()
+                    is None
+                )
+        finally:
+            with db_session(DEFAULT_DB_PATH) as clean_conn:
+                clean_conn.execute("DELETE FROM program_weeks WHERE week_code = ?", (test_wk,))
+                clean_conn.execute("DELETE FROM climbing_sessions WHERE external_id = 'pwa-reg-direct-c1'")
+                clean_conn.execute("DELETE FROM deleted_pwa_sessions WHERE external_id = 'pwa-reg-direct-c1'")
+
+    # 2. Verify file-based deletion tombstones delete laptop rows, reconcile program status, and block resurrection
+    iso_db = tmp_path / "tombstone_sync.db"
+    init_db(iso_db)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    prog_date = "2027-02-02"
+
+    with db_session(iso_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO program_weeks (week_code, date_range, start_date, phase_label, is_deload, week_notes)
+            VALUES ('wk2705', 'Feb 1–7', '2027-02-01', 'Build', 0, '')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO program_sessions (
+                id, week_code, weekday, iso_weekday, date, is_deload,
+                session_type, drill_type, prescription_summary, status
+            ) VALUES (
+                'prog-wk2705-tuesday', 'wk2705', 'Tuesday', 2, ?, 0,
+                'Endurance', 'arc', 'Easy ARC', 'planned'
+            )
+            """,
+            (prog_date,),
+        )
+
+        file1 = inbox / "gym-log-clipboard-z.json"
+        file1.write_text(
+            json.dumps(
+                {
+                    "schema": "climblog-pwa-v3",
+                    "entries": [
+                        {
+                            "id": "phone-c-1",
+                            "type": "climbing",
+                            "date": prog_date,
+                            "session_type": "Endurance",
+                            "drill_type": "arc",
+                            "rope_mode": "Spray Wall",
+                            "rpe": 5,
+                            "peak_pump": 3,
+                            "feeling_strong": 4,
+                            "adherence_status": "planned",
+                            "notes": "Synced from phone",
+                            "created_at": "2027-02-02T18:00:00Z",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res1 = sync_all_sources(conn, project_root=tmp_path, inbox_dir=inbox)
+        assert res1["climbing_upserted"] == 1
+        assert conn.execute("SELECT status FROM program_sessions WHERE id = 'prog-wk2705-tuesday'").fetchone()["status"] == "completed"
+
+        # Earlier-sorting ASCII filename with newer mtime deleting phone-c-1
+        file2 = inbox / "gym-log-2026-01-01.json"
+        file2.write_text(
+            json.dumps(
+                {
+                    "schema": "climblog-pwa-v3",
+                    "entries": [],
+                    "deleted_ids": ["phone-c-1"],
+                    "deleted_entries": [{"id": "phone-c-1", "deleted_at": "2027-02-02T19:00:00Z"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        st1 = file1.stat()
+        os.utime(file2, (st1.st_mtime + 10, st1.st_mtime + 10))
+
+        res2 = sync_all_sources(conn, project_root=tmp_path, inbox_dir=inbox)
+        assert res2["climbing_deleted"] == 1
+        assert (
+            conn.execute("SELECT 1 FROM climbing_sessions WHERE external_id = 'pwa-phone-c-1'").fetchone()
+            is None
+        )
+        assert conn.execute("SELECT status FROM program_sessions WHERE id = 'prog-wk2705-tuesday'").fetchone()["status"] == "planned"
+
+        # Force re-sync with old file1 still in inbox -> tombstone must prevent resurrection
+        res3 = sync_all_sources(conn, project_root=tmp_path, inbox_dir=inbox, force=True)
+        assert res3["errors"] == []
+        assert (
+            conn.execute("SELECT 1 FROM climbing_sessions WHERE external_id = 'pwa-phone-c-1'").fetchone()
+            is None
+        )
+        assert conn.execute("SELECT status FROM program_sessions WHERE id = 'prog-wk2705-tuesday'").fetchone()["status"] == "planned"

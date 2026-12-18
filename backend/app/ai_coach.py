@@ -31,6 +31,7 @@ from app.db import (
     utc_now_iso,
 )
 from app.knowledge_base import CLIMBING_METHOD_CATALOG
+from app.parsers.climbing_notes import format_week_date_range, resolve_week_start_date
 
 DEFAULT_CLI_TIMEOUT_SEC = 420.0
 _QUOTA_CACHE: dict[str, Any] = {"ts": 0.0, "lines": []}
@@ -509,7 +510,13 @@ def _normalize_proposed_weeks(
 
         start_date_str = str(pw.get("start_date") or "").strip()
         if not _is_valid_iso_date(start_date_str):
-            start_date_str = (existing_wk or {}).get("start_date") or "2026-12-14"
+            try:
+                start_date_str = resolve_week_start_date(
+                    wk_code, None, (existing_wk or {}).get("start_date")
+                )
+            except ValueError:
+                today = date.today()
+                start_date_str = (today - timedelta(days=today.weekday())).isoformat()
         date_range = str(pw.get("date_range") or "").strip() or (existing_wk or {}).get("date_range") or wk_code
         phase_label = str(pw.get("phase_label") or "").strip() or (existing_wk or {}).get("phase_label") or "Training Block"
         wk_deload = int(pw.get("is_deload", (existing_wk or {}).get("is_deload", 0)) or 0)
@@ -1338,11 +1345,18 @@ def apply_program_adaptation(
     for pw in normalized_weeks:
         wk = pw["week_code"]
         existing_wk = conn.execute("SELECT * FROM program_weeks WHERE week_code = ?", (wk,)).fetchone()
+        try:
+            resolved_start = resolve_week_start_date(
+                wk, pw.get("start_date"), existing_wk["start_date"] if existing_wk else None
+            )
+        except ValueError:
+            today = date.today()
+            resolved_start = (today - timedelta(days=today.weekday())).isoformat()
         weeks_to_upsert.append(
             {
                 "week_code": wk,
-                "date_range": pw.get("date_range") or (existing_wk["date_range"] if existing_wk else wk),
-                "start_date": pw.get("start_date") or (existing_wk["start_date"] if existing_wk else "2026-12-14"),
+                "date_range": pw.get("date_range") or (existing_wk["date_range"] if existing_wk else format_week_date_range(resolved_start)),
+                "start_date": resolved_start,
                 "phase_label": pw.get("phase_label") or (existing_wk["phase_label"] if existing_wk else "Adapted"),
                 "is_deload": int(pw.get("is_deload", 0)),
                 "week_notes": pw.get("week_notes", ""),

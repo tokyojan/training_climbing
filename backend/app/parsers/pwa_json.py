@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from app.db import utc_now_iso
 from app.knowledge_base import DRILL_BY_ID
 
 
@@ -207,8 +208,9 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
     entries: list[dict[str, Any]]
     if isinstance(payload, list):
         entries = payload
-    elif isinstance(payload, dict) and "entries" in payload:
-        entries = payload["entries"]
+    elif isinstance(payload, dict) and ("entries" in payload or "deleted_ids" in payload or "deleted_entries" in payload):
+        raw_entries = payload.get("entries")
+        entries = raw_entries if isinstance(raw_entries, list) else []
     elif isinstance(payload, dict) and "type" in payload:
         entries = [payload]
     else:
@@ -319,6 +321,186 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
             )
 
     return finger_rows, climbing_rows
+
+
+def _extract_raw_pwa_entries(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        if isinstance(payload.get("entries"), list):
+            return [x for x in payload["entries"] if isinstance(x, dict)]
+        if "type" in payload:
+            return [payload]
+    return []
+
+
+def extract_pwa_deletions(payload: Any) -> list[dict[str, str]]:
+    """Normalize tombstone deletion records from a PWA payload or direct deletion list."""
+    raw_items: list[Any] = []
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        if isinstance(payload.get("deleted_entries"), list):
+            raw_items.extend(payload["deleted_entries"])
+        if isinstance(payload.get("deleted_ids"), list):
+            raw_items.extend(payload["deleted_ids"])
+
+    now_iso = utc_now_iso()
+    by_ext: dict[str, dict[str, str]] = {}
+    for item in raw_items:
+        if isinstance(item, str):
+            raw_id = item.strip()
+            del_at = now_iso
+        elif isinstance(item, dict):
+            raw_id = str(item.get("id") or item.get("external_id") or "").strip()
+            del_at = str(item.get("deleted_at") or "").strip() or now_iso
+        else:
+            continue
+        if not raw_id:
+            continue
+        ext_id = raw_id if raw_id.startswith("pwa-") else f"pwa-{raw_id}"
+        raw_short = raw_id[4:] if raw_id.startswith("pwa-") else raw_id
+        prev = by_ext.get(ext_id)
+        if prev is None or del_at > prev["deleted_at"]:
+            by_ext[ext_id] = {
+                "external_id": ext_id,
+                "raw_short": raw_short,
+                "deleted_at": del_at,
+            }
+    return list(by_ext.values())
+
+
+def _reconcile_program_sessions_for_dates(conn: sqlite3.Connection, dates: set[str]) -> None:
+    """Recompute planned/completed/modified status on program dates affected by deletions."""
+    for sess_date in sorted(dates):
+        if not sess_date:
+            continue
+        c_rows = conn.execute(
+            "SELECT adherence_status FROM climbing_sessions WHERE date = ?", (sess_date,)
+        ).fetchall()
+        f_rows = conn.execute(
+            "SELECT adherence_status FROM finger_sessions WHERE date = ?", (sess_date,)
+        ).fetchall()
+        remaining = [*c_rows, *f_rows]
+        if not remaining:
+            conn.execute(
+                "UPDATE program_sessions SET status = 'planned' WHERE date = ? AND status IN ('completed', 'modified')",
+                (sess_date,),
+            )
+        elif any(str(r["adherence_status"] or "") in ("modified", "changed") for r in remaining):
+            conn.execute(
+                "UPDATE program_sessions SET status = 'modified' WHERE date = ? AND status IN ('planned', 'completed')",
+                (sess_date,),
+            )
+        else:
+            conn.execute(
+                "UPDATE program_sessions SET status = 'completed' WHERE date = ? AND status IN ('planned', 'modified')",
+                (sess_date,),
+            )
+
+
+def apply_pwa_deletions(conn: sqlite3.Connection, payload: Any) -> dict[str, int]:
+    """Record PWA deletion tombstones, delete matching DB rows, and reconcile program dates."""
+    deletions = extract_pwa_deletions(payload)
+    if not deletions:
+        return {"finger_deleted": 0, "climbing_deleted": 0}
+
+    affected_dates: set[str] = set()
+    finger_deleted = 0
+    climbing_deleted = 0
+
+    for d in deletions:
+        ext_id = d["external_id"]
+        raw_short = d["raw_short"]
+        conn.execute(
+            """
+            INSERT INTO deleted_pwa_sessions (external_id, deleted_at)
+            VALUES (?, ?)
+            ON CONFLICT(external_id) DO UPDATE SET
+                deleted_at = CASE
+                    WHEN excluded.deleted_at > deleted_pwa_sessions.deleted_at THEN excluded.deleted_at
+                    ELSE deleted_pwa_sessions.deleted_at
+                END
+            """,
+            (ext_id, d["deleted_at"]),
+        )
+        for row in conn.execute(
+            "SELECT date FROM finger_sessions WHERE external_id IN (?, ?) AND source = 'iphone_pwa'",
+            (ext_id, raw_short),
+        ).fetchall():
+            affected_dates.add(str(row["date"]))
+        for row in conn.execute(
+            "SELECT date FROM climbing_sessions WHERE external_id IN (?, ?) AND source = 'iphone_pwa'",
+            (ext_id, raw_short),
+        ).fetchall():
+            affected_dates.add(str(row["date"]))
+
+        cur_f = conn.execute(
+            "DELETE FROM finger_sessions WHERE external_id IN (?, ?) AND source = 'iphone_pwa'",
+            (ext_id, raw_short),
+        )
+        cur_c = conn.execute(
+            "DELETE FROM climbing_sessions WHERE external_id IN (?, ?) AND source = 'iphone_pwa'",
+            (ext_id, raw_short),
+        )
+        finger_deleted += cur_f.rowcount
+        climbing_deleted += cur_c.rowcount
+
+    _reconcile_program_sessions_for_dates(conn, affected_dates)
+    return {"finger_deleted": finger_deleted, "climbing_deleted": climbing_deleted}
+
+
+def filter_out_tombstoned_pwa_rows(
+    conn: sqlite3.Connection,
+    finger_rows: list[dict[str, Any]],
+    climbing_rows: list[dict[str, Any]],
+    entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Skip tombstoned entries unless a newer updated_at/created_at resurrects the ID."""
+    tombstones = {
+        r["external_id"]: r["deleted_at"]
+        for r in conn.execute("SELECT external_id, deleted_at FROM deleted_pwa_sessions").fetchall()
+    }
+    if not tombstones:
+        return finger_rows, climbing_rows, entries
+
+    entry_ts: dict[str, str] = {}
+    for item in entries:
+        raw_id = str(item.get("id") or "").strip()
+        if not raw_id:
+            continue
+        ext_id = raw_id if raw_id.startswith("pwa-") else f"pwa-{raw_id}"
+        ts = str(item.get("updated_at") or item.get("created_at") or "").strip()
+        entry_ts[ext_id] = ts
+
+    resurrected: set[str] = set()
+    blocked: set[str] = set()
+    for ext_id, deleted_at in tombstones.items():
+        if ext_id in entry_ts:
+            ts = entry_ts[ext_id]
+            if ts and ts > deleted_at:
+                resurrected.add(ext_id)
+            else:
+                blocked.add(ext_id)
+
+    for ext_id in resurrected:
+        conn.execute("DELETE FROM deleted_pwa_sessions WHERE external_id = ?", (ext_id,))
+
+    filtered_f = [r for r in finger_rows if r["external_id"] not in blocked]
+    filtered_c = [r for r in climbing_rows if r["external_id"] not in blocked]
+    filtered_entries = [
+        item
+        for item in entries
+        if (
+            (
+                str(item.get("id") or "").strip()
+                if str(item.get("id") or "").strip().startswith("pwa-")
+                else f"pwa-{str(item.get('id') or '').strip()}"
+            )
+            not in blocked
+        )
+    ]
+    return filtered_f, filtered_c, filtered_entries
 
 
 def mark_matching_program_sessions(conn: sqlite3.Connection, entries: list[dict[str, Any]]) -> None:

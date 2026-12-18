@@ -16,5 +16,6 @@ __pycache__/
 frontend/node_modules/
 frontend/dist/
 
-# macOS
+# macOS & local review artifacts
 .DS_Store
+CODE_REVIEW_REPORT.md

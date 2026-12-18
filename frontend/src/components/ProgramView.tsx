@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { buildWeekDeloadTogglePayload } from '../lib/loggerWorkflows';
 import {
   CLIMBING_METHODS_BY_TYPE,
   findMethodMeta,
@@ -188,10 +189,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
   };
 
   const handleToggleWeekDeload = async (wkCode: string, currentVal: number) => {
-    await api.upsertProgramWeek({
-      week_code: wkCode,
-      is_deload: currentVal ? 0 : 1,
-    });
+    await api.upsertProgramWeek(buildWeekDeloadTogglePayload(wkCode, currentVal));
     await loadProgram();
   };
 

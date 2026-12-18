@@ -35,19 +35,30 @@ import {
   initPersistentProgram,
   isCustomProgramLoaded,
   loadOfflineProgram,
-  type MethodSetConfig,
   saveOfflineProgram,
   TECHNIQUE_CUES,
 } from '../lib/methodCatalog';
+import {
+  applyDoDifferentForTab,
+  buildClimbingEntryFromForm,
+  buildFingerEntryFromForm,
+  climbingEntryToFormState,
+  fingerEntryToFormState,
+  resizeSetLogs,
+  type AdherenceStatus,
+} from '../lib/loggerWorkflows';
 import {
   addOfflineEntry,
   buildExportPayloadJson,
   computeIsoWeekCode,
   consumeUrlHealthHash,
+  countUnsyncedChanges,
   deleteOfflineEntry,
   exportAndShareEntries,
+  hasExportableChanges,
   initPersistentHealth,
   initPersistentStorage,
+  loadDeletedOfflineEntries,
   loadLastVenues,
   loadOfflineEntries,
   loadOfflineHealth,
@@ -59,6 +70,7 @@ import {
   saveOfflineHealthDays,
   updateOfflineEntry,
   type OfflineClimbingEntry,
+  type OfflineDeletedEntry,
   type OfflineEntry,
   type OfflineFingerEntry,
 } from '../lib/offlineStore';
@@ -97,56 +109,6 @@ function todayIso(): string {
   return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
-function createEmptySetLog(setNum: number, cfg: MethodSetConfig, prev?: ClimbingSetLog): ClimbingSetLog {
-  return {
-    set_num: setNum,
-    grade: prev?.grade || '',
-    secondary_grade: cfg.secondaryGradeLabel ? prev?.secondary_grade || '' : undefined,
-    outcome: cfg.outcomes[0] || '',
-    duration_min: cfg.hasDurationMin ? prev?.duration_min ?? cfg.defaultDurationMin ?? 20 : undefined,
-    max_hold: cfg.hasMaxHold ? null : undefined,
-    moves: cfg.hasMoves ? cfg.defaultMoves ?? 100 : undefined,
-    tries: cfg.hasTries ? 2 : undefined,
-    comment: '',
-  };
-}
-
-function resizeSetLogs(
-  prev: ClimbingSetLog[],
-  targetCount: number,
-  cfg: MethodSetConfig
-): ClimbingSetLog[] {
-  const safeCount = Math.max(1, Math.min(20, Math.round(targetCount) || 1));
-  return Array.from({ length: safeCount }, (_, i) => {
-    const existing = prev[i];
-    if (existing) {
-      return {
-        ...existing,
-        set_num: i + 1,
-        secondary_grade: cfg.secondaryGradeLabel ? existing.secondary_grade || '' : undefined,
-        outcome: existing.outcome && cfg.outcomes.includes(existing.outcome) ? existing.outcome : cfg.outcomes[0] || existing.outcome || '',
-        duration_min: cfg.hasDurationMin ? existing.duration_min ?? cfg.defaultDurationMin ?? 20 : undefined,
-        max_hold: cfg.hasMaxHold ? existing.max_hold ?? null : undefined,
-        moves: cfg.hasMoves ? existing.moves ?? cfg.defaultMoves ?? 100 : undefined,
-        tries: cfg.hasTries ? existing.tries ?? 2 : undefined,
-      };
-    }
-    const seed = prev[prev.length - 1];
-    return createEmptySetLog(i + 1, cfg, seed);
-  });
-}
-
-function summarizeSetLogs(logs: ClimbingSetLog[]): string {
-  const parts: string[] = [];
-  for (const s of logs) {
-    const g = s.secondary_grade ? `${s.grade} / ${s.secondary_grade}` : s.grade;
-    if (g && s.outcome) parts.push(`S${s.set_num}: ${g} (${s.outcome})`);
-    else if (g) parts.push(`S${s.set_num}: ${g}`);
-    else if (s.outcome) parts.push(`S${s.set_num}: ${s.outcome}`);
-  }
-  return parts.join(' · ');
-}
-
 export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   isStandalonePwa,
   onDirectSaved,
@@ -154,6 +116,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 }) => {
   const [tab, setTab] = useState<'climbing' | 'finger' | 'history'>('climbing');
   const [entries, setEntries] = useState<OfflineEntry[]>(() => loadOfflineEntries());
+  const [deletedEntries, setDeletedEntries] = useState<OfflineDeletedEntry[]>(() =>
+    loadDeletedOfflineEntries()
+  );
   const [programWeeks, setProgramWeeks] = useState<ProgramWeek[]>(() => loadOfflineProgram());
   const [customPlanActive, setCustomPlanActive] = useState<boolean>(() => isCustomProgramLoaded());
   const [healthByDate, setHealthByDate] = useState<Record<string, DailyHealthRow>>(() => {
@@ -188,6 +153,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [fSleepOk, setFSleepOk] = useState<boolean | null>(true);
   const [fIsDeload, setFIsDeload] = useState<boolean>(false);
   const [fWarmupOk, setFWarmupOk] = useState<boolean>(true);
+  const [fAdherence, setFAdherence] = useState<AdherenceStatus>('planned');
   const [fNotes, setFNotes] = useState<string>('');
   const [showFingerDetails, setShowFingerDetails] = useState<boolean>(false);
 
@@ -231,6 +197,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   useEffect(() => {
     void initPersistentStorage().then((restored) => {
       if (restored && restored.length > 0) setEntries(restored);
+      setDeletedEntries(loadDeletedOfflineEntries());
     });
     void initPersistentHealth().then(({ health }) => {
       if (health) setHealthByDate((prev) => ({ ...health, ...prev }));
@@ -419,6 +386,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     setCAdherence('planned');
     setCChangedMode(false);
     setCDeviationReason('');
+    setFAdherence('planned');
 
     if (ps.include_finger) {
       if (ps.finger_protocol) setFProto(ps.finger_protocol);
@@ -457,66 +425,50 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const handleLoadEntryForEdit = (entry: OfflineEntry) => {
     setEditingId(entry.id);
     if (entry.type === 'finger') {
-      setFDate(entry.date);
-      setFProto(entry.protocol_type);
-      setFGrip(entry.grip_type);
-      setFEdge(entry.edge_mm);
-      setFWeight(entry.weight_kg);
-      setFSets(entry.sets);
-      setFReps(entry.reps);
-      setFHoldSec(entry.hold_sec);
-      setFRestSec(entry.rest_sec);
-      setFRirL(entry.rir_left ?? 1);
-      setFRirR(entry.rir_right ?? 1);
-      setFFeelingStrong(entry.feeling_strong);
-      setFSleepOk(entry.sleep_ok);
-      setFIsDeload(entry.is_deload);
-      setFWarmupOk(entry.warmup_ok);
-      setFNotes(entry.notes);
+      const st = fingerEntryToFormState(entry);
+      setFDate(st.date);
+      setFProto(st.protocolType);
+      setFGrip(st.gripType);
+      setFEdge(st.edgeMm);
+      setFWeight(st.weightKg);
+      setFSets(st.sets);
+      setFReps(st.reps);
+      setFHoldSec(st.holdSec);
+      setFRestSec(st.restSec);
+      setFRirL(st.rirLeft);
+      setFRirR(st.rirRight);
+      setFFeelingStrong(st.feelingStrong);
+      setFSleepOk(st.sleepOk);
+      setFIsDeload(st.isDeload);
+      setFWarmupOk(st.warmupOk);
+      setFAdherence(st.adherence);
+      setFNotes(st.notes);
       setTab('finger');
     } else {
-      const cfg = getMethodSetConfig(entry.drill_type);
-      setCDate(entry.date);
-      setCType(entry.session_type);
-      setCDrill(entry.drill_type);
-      setCRopeMode(entry.rope_mode);
-      setCWallAngle(entry.wall_angle);
-      setCSessionEnding(entry.session_ending);
-      const isOut = entry.indoor === false || entry.location_style?.toLowerCase().includes('outdoor');
-      setCIndoor(!isOut);
-      setCVenueName(entry.venue_name || (!['Gym', 'Outdoor Crag', entry.rope_mode].includes(entry.location_style) ? entry.location_style : ''));
-      setCDuration(entry.duration_min);
-      const loadedCount = entry.set_logs?.length || entry.sets_count || cfg.defaultCount;
-      setCSetsCount(loadedCount);
-      if (entry.set_logs && entry.set_logs.length > 0) {
-        setCSetLogs(entry.set_logs);
-      } else {
-        setCSetLogs([
-          {
-            set_num: 1,
-            grade: entry.grades_summary || '',
-            outcome: cfg.outcomes[0] || '',
-            duration_min: entry.arc_minutes && loadedCount ? Math.round(entry.arc_minutes / loadedCount) : undefined,
-            max_hold: entry.green_circuit_max_hold ?? undefined,
-            comment: entry.notes || '',
-          },
-          ...Array.from({ length: Math.max(0, loadedCount - 1) }, (_, idx) =>
-            createEmptySetLog(idx + 2, cfg)
-          ),
-        ]);
-      }
-      if (entry.rest_min !== null) setCRestMin(entry.rest_min);
-      setCRpe(entry.rpe);
-      setCPump(entry.peak_pump);
-      setCFeelingStrong(entry.feeling_strong);
-      setCSleepOk(entry.sleep_ok);
-      setCIsDeload(entry.is_deload);
-      setCWarmupOk(entry.warmup_ok);
-      setCTechniqueCue(entry.technique_cue || 'No specific cue');
-      setCAdherence(entry.adherence_status);
-      setCChangedMode(entry.adherence_status === 'changed');
-      setCDeviationReason(entry.deviation_reason || '');
-      setCNotes('');
+      const st = climbingEntryToFormState(entry, cRestMin);
+      setCDate(st.date);
+      setCType(st.sessionType);
+      setCDrill(st.drillId);
+      setCRopeMode(st.ropeMode);
+      setCWallAngle(st.wallAngle);
+      setCSessionEnding(st.sessionEnding);
+      setCIndoor(st.indoor);
+      setCVenueName(st.venueName);
+      setCDuration(st.durationMin);
+      setCSetsCount(st.setsCount);
+      setCSetLogs(st.setLogs);
+      setCRestMin(st.restMin);
+      setCRpe(st.rpe);
+      setCPump(st.pump);
+      setCFeelingStrong(st.feelingStrong);
+      setCSleepOk(st.sleepOk);
+      setCIsDeload(st.isDeload);
+      setCWarmupOk(st.warmupOk);
+      setCTechniqueCue(st.techniqueCue);
+      setCAdherence(st.adherence);
+      setCChangedMode(st.changedMode);
+      setCDeviationReason(st.deviationReason);
+      setCNotes(st.notes);
       setTab('climbing');
     }
     showToast('Loaded saved workout for editing.');
@@ -524,55 +476,50 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
 
   const handleSaveFinger = async () => {
     const watchScore = healthByDate[fDate]?.sleep_score ?? null;
-    const doneCount = completedSets.filter(Boolean).length;
-    const isCompleted = doneCount === 0 || doneCount === completedSets.length;
-    const rawNote = fNotes.trim();
-    const partialMsg = !isCompleted ? `${doneCount}/${fSets} sets completed` : '';
-    const finalNotes =
-      partialMsg && !rawNote.includes('sets completed')
-        ? rawNote
-          ? `${partialMsg}. ${rawNote}`
-          : partialMsg
-        : rawNote;
-
-    const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
-    const entry: OfflineFingerEntry = {
-      id: editingId || `f-${Date.now()}`,
-      type: 'finger',
-      date: fDate,
-      week_code: computeIsoWeekCode(fDate),
-      protocol_type: fProto,
-      grip_type: fGrip,
-      edge_mm: fEdge,
-      sets: fSets,
-      reps: fReps,
-      weight_kg: fWeight,
-      hold_sec: fHoldSec,
-      rest_sec: fRestSec,
-      rir_left: fRirL,
-      rir_right: fRirR,
-      feeling_strong: fFeelingStrong,
-      sleep_ok: fSleepOk,
-      watch_sleep_score: watchScore,
-      is_deload: fIsDeload,
-      warmup_ok: fWarmupOk,
-      adherence_status: cAdherence,
-      completed: isCompleted,
-      notes: finalNotes,
-      synced: false,
-      created_at: prevEntry?.created_at || new Date().toISOString(),
-    };
+    const prevEntry = editingId
+      ? entries.find((e): e is OfflineFingerEntry => e.id === editingId && e.type === 'finger') ?? null
+      : null;
+    const entry = buildFingerEntryFromForm(
+      {
+        date: fDate,
+        protocolType: fProto,
+        gripType: fGrip,
+        edgeMm: fEdge,
+        weightKg: fWeight,
+        sets: fSets,
+        reps: fReps,
+        holdSec: fHoldSec,
+        restSec: fRestSec,
+        rirLeft: fRirL,
+        rirRight: fRirR,
+        feelingStrong: fFeelingStrong,
+        sleepOk: fSleepOk,
+        isDeload: fIsDeload,
+        warmupOk: fWarmupOk,
+        adherence: fAdherence,
+        notes: fNotes,
+      },
+      {
+        completedSets,
+        editingId,
+        prevEntry,
+        watchSleepScore: watchScore,
+      }
+    );
     const wasEditing = Boolean(editingId);
     const updated = wasEditing ? updateOfflineEntry(entry) : addOfflineEntry(entry);
     setEntries(updated);
+    setDeletedEntries(loadDeletedOfflineEntries());
     setEditingId(null);
     setFNotes('');
+    setFAdherence('planned');
     setCompletedSets(Array(fSets).fill(false));
 
     if (!isStandalonePwa) {
       try {
         await api.createFinger(entry as unknown as Record<string, unknown>);
         setEntries(markAllSynced());
+        setDeletedEntries(loadDeletedOfflineEntries());
         if (onDirectSaved) await onDirectSaved();
         showToast(wasEditing ? 'Finger workout updated in Mac DB!' : 'Finger workout saved to Mac database!');
         return;
@@ -584,79 +531,62 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleSaveClimbing = async () => {
-    const cleanSets = cSetLogs.map((s, idx) => ({
-      ...s,
-      set_num: idx + 1,
-      grade: s.grade.trim(),
-      secondary_grade: s.secondary_grade?.trim(),
-      comment: s.comment.trim(),
-    }));
-    const setDurs = cleanSets
-      .map((s) => s.duration_min)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
-    const arcTotal =
-      activeSetConfig.hasDurationMin && setDurs.length > 0
-        ? Math.round(setDurs.reduce((a, b) => a + b, 0) * 10) / 10
-        : null;
-    const setHolds = cleanSets
-      .map((s) => s.max_hold)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
-    const derivedMaxHold = setHolds.length > 0 ? Math.max(...setHolds) : null;
-    const derivedGrades = summarizeSetLogs(cleanSets);
-    const venueLabel = cVenueName.trim()
-      ? `${cIndoor ? 'Gym' : 'Crag'}: ${cVenueName.trim()}`
-      : cIndoor
-      ? 'Indoor Gym'
-      : 'Outdoor Crag';
     if (cVenueName.trim()) saveLastVenue(cIndoor, cVenueName.trim());
 
     const watchScore = healthByDate[cDate]?.sleep_score ?? null;
-    const prevEntry = editingId ? entries.find((e) => e.id === editingId) : null;
-    const entry: OfflineClimbingEntry = {
-      id: editingId || `c-${Date.now()}`,
-      type: 'climbing',
-      date: cDate,
-      week_code: computeIsoWeekCode(cDate),
-      session_type: cType,
-      drill_type: cDrill,
-      rope_mode: cRopeMode,
-      wall_angle: cWallAngle,
-      session_ending: cSessionEnding,
-      location_style: venueLabel,
-      venue_name: cVenueName.trim(),
-      indoor: cIndoor,
-      duration_min: cDuration,
-      sets_count: cleanSets.length,
-      rest_min: activeMethodMeta.showSetsRest ? cRestMin : null,
-      rpe: cRpe,
-      peak_pump: cPump,
-      feeling_strong: cFeelingStrong,
-      sleep_ok: cSleepOk,
-      watch_sleep_score: watchScore,
-      is_deload: cIsDeload,
-      warmup_ok: cWarmupOk,
-      technique_cue: cTechniqueCue === 'No specific cue' ? '' : cTechniqueCue,
-      adherence_status: cChangedMode ? 'changed' : cAdherence,
-      deviation_reason: cChangedMode ? cDeviationReason : '',
-      arc_minutes: arcTotal,
-      green_circuit_max_hold: derivedMaxHold,
-      grades_summary: derivedGrades,
-      set_logs: cleanSets,
-      notes: cNotes.trim(),
-      synced: false,
-      created_at: prevEntry?.created_at || new Date().toISOString(),
-    };
+    const prevEntry = editingId
+      ? entries.find((e): e is OfflineClimbingEntry => e.id === editingId && e.type === 'climbing') ?? null
+      : null;
+    const entry = buildClimbingEntryFromForm(
+      {
+        date: cDate,
+        sessionType: cType,
+        drillId: cDrill,
+        ropeMode: cRopeMode,
+        wallAngle: cWallAngle,
+        sessionEnding: cSessionEnding,
+        indoor: cIndoor,
+        venueName: cVenueName,
+        durationMin: cDuration,
+        setsCount: cSetsCount,
+        restMin: cRestMin,
+        setLogs: cSetLogs,
+        rpe: cRpe,
+        pump: cPump,
+        feelingStrong: cFeelingStrong,
+        sleepOk: cSleepOk,
+        isDeload: cIsDeload,
+        warmupOk: cWarmupOk,
+        techniqueCue: cTechniqueCue,
+        adherence: cAdherence,
+        changedMode: cChangedMode,
+        deviationReason: cDeviationReason,
+        notes: cNotes,
+      },
+      {
+        editingId,
+        prevEntry,
+        watchSleepScore: watchScore,
+        showSetsRest: Boolean(activeMethodMeta.showSetsRest),
+        activeSetConfig,
+      }
+    );
     const wasEditing = Boolean(editingId);
     const updated = wasEditing ? updateOfflineEntry(entry) : addOfflineEntry(entry);
     setEntries(updated);
+    setDeletedEntries(loadDeletedOfflineEntries());
     setEditingId(null);
     setCNotes('');
+    setCAdherence('planned');
+    setCChangedMode(false);
+    setCDeviationReason('');
     resetSetLogsForDrill(cDrill, cSetsCount);
 
     if (!isStandalonePwa) {
       try {
         await api.createClimbing(entry as unknown as Record<string, unknown>);
         setEntries(markAllSynced());
+        setDeletedEntries(loadDeletedOfflineEntries());
         if (onDirectSaved) await onDirectSaved();
         showToast(wasEditing ? 'Climbing workout updated in Mac DB!' : 'Climbing workout saved to Mac database!');
         return;
@@ -668,17 +598,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleShareToMac = async () => {
-    if (entries.length === 0) {
-      showToast('No logged sessions yet to export.');
+    if (!hasExportableChanges(entries, deletedEntries)) {
+      showToast('No logged sessions or deletions yet to export.');
       return;
     }
     try {
-      const mode = await exportAndShareEntries(entries);
+      const mode = await exportAndShareEntries(entries, undefined, deletedEntries);
       if (mode === 'cancelled') {
         showToast('Share cancelled — logs remain safely stored on phone.');
         return;
       }
       setEntries(markAllSynced());
+      setDeletedEntries(loadDeletedOfflineEntries());
       showToast(
         mode === 'shared'
           ? 'Saved/Shared! Put the JSON in iCloud Drive → training_tracker/inbox'
@@ -690,13 +621,14 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleCopyLogsJson = async () => {
-    if (entries.length === 0) {
-      showToast('No logged sessions yet to copy.');
+    if (!hasExportableChanges(entries, deletedEntries)) {
+      showToast('No logged sessions or deletions yet to copy.');
       return;
     }
     try {
-      await navigator.clipboard.writeText(buildExportPayloadJson(entries));
+      await navigator.clipboard.writeText(buildExportPayloadJson(entries, undefined, deletedEntries));
       setEntries(markAllSynced());
+      setDeletedEntries(loadDeletedOfflineEntries());
       showToast('Copied workout logs JSON! On Mac: Sync / Inbox → Paste Phone JSON.');
     } catch {
       showToast('Clipboard permission denied — use Sync button instead.');
@@ -761,7 +693,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     }
   };
 
-  const unsyncedCount = entries.filter((e) => !e.synced).length;
+  const unsyncedCount = countUnsyncedChanges(entries, deletedEntries);
   const pumpInfo = PUMP_SCALE_REF.find((p) => p.level === cPump);
 
   const fmtTimer = (sec: number) => {
@@ -828,7 +760,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             <div className="text-sm font-bold text-white">ClimbLog Mobile</div>
             <div className="text-[11px] text-slate-400">
               {unsyncedCount > 0 ? (
-                <span className="font-medium text-amber-300">{unsyncedCount} unsynced workout(s)</span>
+                <span className="font-medium text-amber-300">{unsyncedCount} pending sync change(s)</span>
               ) : (
                 <span className="text-emerald-400">
                   All {entries.length} workout logs synced
@@ -948,8 +880,14 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 </button>
                 <button
                   onClick={() => {
-                    setCChangedMode(true);
-                    setCAdherence('changed');
+                    const nextAdherence = applyDoDifferentForTab(tab, {
+                      cAdherence,
+                      cChangedMode,
+                      fAdherence,
+                    });
+                    setCAdherence(nextAdherence.cAdherence);
+                    setCChangedMode(nextAdherence.cChangedMode);
+                    setFAdherence(nextAdherence.fAdherence);
                   }}
                   className="flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-300"
                 >
@@ -985,6 +923,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
           <button
             onClick={() => {
               setEditingId(null);
+              setCNotes('');
+              setFNotes('');
+              setCAdherence('planned');
+              setCChangedMode(false);
+              setCDeviationReason('');
+              setFAdherence('planned');
               showToast('Edit cancelled.');
             }}
             className="flex items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[11px] text-slate-200"
@@ -1583,6 +1527,19 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
           </div>
 
+          {cNotes.length > 0 && (
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-400">Session Note</label>
+              <textarea
+                rows={2}
+                value={cNotes}
+                onChange={(e) => setCNotes(e.target.value)}
+                placeholder="Optional session notes..."
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 p-2.5 text-xs text-white placeholder:text-slate-500"
+              />
+            </div>
+          )}
+
           <button
             onClick={handleSaveClimbing}
             className="min-h-[48px] w-full rounded-xl bg-emerald-500 py-3 text-sm font-bold text-slate-950 active:scale-[0.99]"
@@ -1613,6 +1570,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
               {fIsDeload ? '✓ De-load Week' : 'De-load Tag'}
             </button>
           </div>
+
+          {fAdherence === 'changed' && (
+            <div className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200">
+              <span>Marked as different from today&apos;s plan</span>
+              <button
+                onClick={() => setFAdherence('planned')}
+                className="rounded-lg bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-slate-200"
+              >
+                Reset
+              </button>
+            </div>
+          )}
 
           <div>
             <label className="text-xs text-slate-400">Finger Exercise</label>
@@ -1913,10 +1882,27 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                     </button>
                     {confirmDeleteId === e.id ? (
                       <button
-                        onClick={() => {
-                          setEntries(deleteOfflineEntry(e.id));
+                        onClick={async () => {
+                          const nextEntries = deleteOfflineEntry(e.id);
+                          setEntries(nextEntries);
+                          setDeletedEntries(loadDeletedOfflineEntries());
                           setConfirmDeleteId(null);
-                          showToast('Deleted workout.');
+                          if (editingId === e.id) {
+                            setEditingId(null);
+                          }
+                          if (!isStandalonePwa) {
+                            try {
+                              await api.deletePwaEntry(e.id);
+                              setEntries(markAllSynced());
+                              setDeletedEntries(loadDeletedOfflineEntries());
+                              if (onDirectSaved) await onDirectSaved();
+                              showToast('Deleted workout from Mac database.');
+                              return;
+                            } catch {
+                              // fallback offline
+                            }
+                          }
+                          showToast('Deleted on phone — tap Sync or Copy JSON to remove from Mac too.');
                         }}
                         className="rounded-lg bg-rose-600 px-2 py-1 text-[10px] font-bold text-white"
                       >

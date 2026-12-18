@@ -239,6 +239,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS deleted_pwa_sessions (
+    external_id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_watch_workouts_date ON watch_workouts(date);
 CREATE INDEX IF NOT EXISTS idx_finger_sessions_date ON finger_sessions(date);
 CREATE INDEX IF NOT EXISTS idx_climbing_sessions_date ON climbing_sessions(date);

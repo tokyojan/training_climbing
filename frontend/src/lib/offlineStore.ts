@@ -25,6 +25,7 @@ export interface OfflineFingerEntry {
   notes: string;
   synced?: boolean;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface OfflineClimbingEntry {
@@ -60,11 +61,21 @@ export interface OfflineClimbingEntry {
   notes: string;
   synced?: boolean;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface OfflineDeletedEntry {
+  id: string;
+  type?: 'finger' | 'climbing';
+  date?: string;
+  deleted_at: string;
+  synced?: boolean;
 }
 
 export type OfflineEntry = OfflineFingerEntry | OfflineClimbingEntry;
 
 const STORAGE_KEY = 'climblog_offline_entries_v3';
+const DELETED_ENTRIES_KEY = 'climblog_deleted_entries_v1';
 const OFFLINE_HEALTH_KEY = 'climblog_offline_health_v1';
 const OFFLINE_MANUAL_HEALTH_KEY = 'climblog_manual_health_v1';
 const LAST_VENUE_KEY = 'climblog_last_venues_v1';
@@ -132,16 +143,27 @@ export async function initPersistentStorage(): Promise<OfflineEntry[] | null> {
     // ignore
   }
   const current = loadOfflineEntries();
+  let restoredEntries: OfflineEntry[] | null = null;
   if (current.length === 0) {
     const backedUp = await idbGet<OfflineEntry[]>(STORAGE_KEY);
     if (Array.isArray(backedUp) && backedUp.length > 0) {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(backedUp));
-      return backedUp;
+      restoredEntries = backedUp;
     }
   } else {
     void idbSet(STORAGE_KEY, current);
   }
-  return null;
+
+  const curDeleted = loadDeletedOfflineEntries();
+  if (curDeleted.length === 0) {
+    const backedDeleted = await idbGet<OfflineDeletedEntry[]>(DELETED_ENTRIES_KEY);
+    if (Array.isArray(backedDeleted) && backedDeleted.length > 0) {
+      localStorage.setItem(DELETED_ENTRIES_KEY, JSON.stringify(backedDeleted));
+    }
+  } else {
+    void idbSet(DELETED_ENTRIES_KEY, curDeleted);
+  }
+  return restoredEntries;
 }
 
 export function computeIsoWeekCode(dateStr: string): string {
@@ -173,7 +195,48 @@ export function saveOfflineEntries(entries: OfflineEntry[]): void {
   void idbSet(STORAGE_KEY, entries);
 }
 
+export function loadDeletedOfflineEntries(): OfflineDeletedEntry[] {
+  try {
+    const raw = localStorage.getItem(DELETED_ENTRIES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveDeletedOfflineEntries(items: OfflineDeletedEntry[]): void {
+  const capped = items.slice(0, 500);
+  localStorage.setItem(DELETED_ENTRIES_KEY, JSON.stringify(capped));
+  void idbSet(DELETED_ENTRIES_KEY, capped);
+}
+
+function clearDeletedOfflineId(id: string): void {
+  const existing = loadDeletedOfflineEntries();
+  if (!existing.some((d) => d.id === id)) return;
+  saveDeletedOfflineEntries(existing.filter((d) => d.id !== id));
+}
+
+export function countUnsyncedChanges(
+  entries: OfflineEntry[],
+  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries()
+): number {
+  return (
+    entries.filter((e) => !e.synced).length +
+    deletedEntries.filter((d) => !d.synced).length
+  );
+}
+
+export function hasExportableChanges(
+  entries: OfflineEntry[],
+  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries()
+): boolean {
+  return entries.length > 0 || deletedEntries.length > 0;
+}
+
 export function addOfflineEntry(entry: OfflineEntry): OfflineEntry[] {
+  clearDeletedOfflineId(entry.id);
   const existing = loadOfflineEntries();
   const next = [entry, ...existing];
   saveOfflineEntries(next);
@@ -181,9 +244,14 @@ export function addOfflineEntry(entry: OfflineEntry): OfflineEntry[] {
 }
 
 export function updateOfflineEntry(updated: OfflineEntry): OfflineEntry[] {
+  clearDeletedOfflineId(updated.id);
   const existing = loadOfflineEntries();
   const idx = existing.findIndex((e) => e.id === updated.id);
-  const cleanUpdated: OfflineEntry = { ...updated, synced: false };
+  const cleanUpdated: OfflineEntry = {
+    ...updated,
+    synced: false,
+    updated_at: new Date().toISOString(),
+  };
   const next =
     idx >= 0
       ? existing.map((e, i) => (i === idx ? cleanUpdated : e))
@@ -193,30 +261,52 @@ export function updateOfflineEntry(updated: OfflineEntry): OfflineEntry[] {
 }
 
 export function deleteOfflineEntry(id: string): OfflineEntry[] {
-  const next = loadOfflineEntries().filter((e) => e.id !== id);
+  const existing = loadOfflineEntries();
+  const target = existing.find((e) => e.id === id);
+  const next = existing.filter((e) => e.id !== id);
   saveOfflineEntries(next);
+
+  const tombstones = loadDeletedOfflineEntries().filter((d) => d.id !== id);
+  const tombstone: OfflineDeletedEntry = {
+    id,
+    type: target?.type,
+    date: target?.date,
+    deleted_at: new Date().toISOString(),
+    synced: false,
+  };
+  saveDeletedOfflineEntries([tombstone, ...tombstones]);
   return next;
 }
 
 export function markAllSynced(): OfflineEntry[] {
   const next = loadOfflineEntries().map((e) => ({ ...e, synced: true }));
   saveOfflineEntries(next);
+  const deleted = loadDeletedOfflineEntries();
+  if (deleted.length > 0) {
+    saveDeletedOfflineEntries(deleted.map((d) => ({ ...d, synced: true })));
+  }
   return next;
 }
 
 export function buildExportPayloadJson(
   entries: OfflineEntry[],
-  manualHealthMap?: Record<string, ManualHealthRecord>
+  manualHealthMap?: Record<string, ManualHealthRecord>,
+  deletedEntries?: OfflineDeletedEntry[]
 ): string {
   const healthMap = manualHealthMap ?? loadManualHealthDays();
   const dailyHealth = Object.values(healthMap)
     .sort((a, b) => a.date.localeCompare(b.date))
     .map(({ synced: _s, updated_at: _u, ...rest }) => rest);
+  const tombstones = (deletedEntries ?? loadDeletedOfflineEntries()).map(
+    ({ synced: _s, ...rest }) => rest
+  );
   return JSON.stringify(
     {
       schema: 'climblog-pwa-v3',
       exported_at: new Date().toISOString(),
       entries,
+      deleted_ids: tombstones.map((t) => t.id),
+      deleted_entries: tombstones,
       daily_health: dailyHealth,
     },
     null,
@@ -226,7 +316,8 @@ export function buildExportPayloadJson(
 
 export async function exportAndShareEntries(
   entries: OfflineEntry[],
-  manualHealthMap?: Record<string, ManualHealthRecord>
+  manualHealthMap?: Record<string, ManualHealthRecord>,
+  deletedEntries?: OfflineDeletedEntry[]
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const now = new Date();
   const offsetMs = now.getTimezoneOffset() * 60000;
@@ -234,7 +325,7 @@ export async function exportAndShareEntries(
   const today = local.toISOString().slice(0, 10);
   const hhmmss = local.toISOString().slice(11, 19).replace(/:/g, '');
   const filename = `gym-log-${today}-${hhmmss}.json`;
-  const payload = buildExportPayloadJson(entries, manualHealthMap);
+  const payload = buildExportPayloadJson(entries, manualHealthMap, deletedEntries);
 
   const file = new File([payload], filename, { type: 'application/json' });
 

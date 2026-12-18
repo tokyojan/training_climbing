@@ -51,6 +51,28 @@ def week_code_to_date(week_code: str, iso_weekday: int = 1, day_offset: int = 0)
     return d.isoformat()
 
 
+def format_week_date_range(start_date_iso: str) -> str:
+    """Format a Monday ISO date into a compact human-readable week range."""
+    mon = date.fromisoformat(start_date_iso[:10])
+    sun = mon + timedelta(days=6)
+    if mon.month == sun.month:
+        return f"{mon.strftime('%b')} {mon.day}–{sun.day}"
+    return f"{mon.strftime('%b')} {mon.day}–{sun.strftime('%b')} {sun.day}"
+
+
+def resolve_week_start_date(
+    week_code: str,
+    explicit_start_date: str | None = None,
+    existing_start_date: str | None = None,
+) -> str:
+    """Resolve week start date from explicit input, existing row, or ISO week code."""
+    if explicit_start_date and explicit_start_date.strip():
+        return date.fromisoformat(explicit_start_date.strip()[:10]).isoformat()
+    if existing_start_date and existing_start_date.strip():
+        return existing_start_date.strip()[:10]
+    return week_code_to_date(week_code, iso_weekday=1)
+
+
 def _next_iso_week(prev_wk: str) -> str:
     m = re.match(r"^wk(\d{2})(\d{2})$", prev_wk, re.IGNORECASE)
     if not m:

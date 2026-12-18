@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "tsc --noEmit -p tsconfig.test.json && node scripts/run-tests.mjs",
     "build": "tsc --noEmit && vite build",
     "build:pwa": "VITE_STANDALONE_PWA=true tsc --noEmit && VITE_STANDALONE_PWA=true vite build"
   },
