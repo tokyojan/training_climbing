@@ -1450,6 +1450,688 @@ def compute_recovery_insights(
     }
 
 
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, val))
+
+
+def _battery_zone(score: int) -> tuple[str, str, str]:
+    if score >= 80:
+        return "peak", "Peak Charge", "green"
+    if score >= 60:
+        return "ready", "Ready to Train", "emerald"
+    if score >= 40:
+        return "moderate", "Moderate — Cap Volume", "amber"
+    return "recharge", "Low Battery — Recharge", "red"
+
+
+def _bottleneck_battery_score(s: float, f: float, n: float) -> int:
+    weighted = 0.35 * s + 0.35 * f + 0.30 * n
+    weakest = min(s, f, n)
+    return int(round(_clamp(0.65 * weighted + 0.35 * weakest, 10.0, 100.0)))
+
+
+def _evaluate_watch_verification(
+    has_watch: bool,
+    watch_sys_raw: float | None,
+    sleep_feeling: str | None,
+    forearm_feeling: str | None,
+) -> tuple[str, str, str]:
+    """Classify 4-quadrant agreement between Apple Watch metrics and subjective daily check-in."""
+    has_subj = sleep_feeling is not None or forearm_feeling is not None
+    if has_watch and watch_sys_raw is not None and has_subj:
+        watch_good = watch_sys_raw >= 70.0
+        subj_neg = sleep_feeling == "nok" or forearm_feeling == "sore"
+        subj_pos = sleep_feeling in ("ok", "great") or (sleep_feeling is None and forearm_feeling == "fresh")
+        if watch_good and subj_neg:
+            return (
+                "masked_fatigue",
+                "Watch High vs. Felt Tired/Sore",
+                "Watch biomarkers look solid, yet your check-in flags fatigue (possible HRV masking or light sleep). Cap volume and avoid grinding.",
+            )
+        if watch_good and subj_pos:
+            return (
+                "aligned_ready",
+                "Verified Ready (Watch + Feel Agree)",
+                "Both Apple Watch overnight metrics and your subjective check-in confirm strong systemic readiness.",
+            )
+        if (not watch_good) and subj_pos and not subj_neg:
+            return (
+                "watch_dip_feel_good",
+                "Watch Dip, Feel Rested — Warmup Check",
+                "Watch flagged suppressed overnight metrics while you feel rested. Warm up normally and judge intensity on your final RIR-2 warmup pull.",
+            )
+        if (not watch_good) and subj_neg:
+            return (
+                "aligned_strained",
+                "Confirmed Strain (Watch + Feel Agree)",
+                "Both Apple Watch metrics and your morning check-in confirm incomplete recovery. Prioritize rest or light easy climbing.",
+            )
+    if has_watch:
+        return (
+            "watch_only",
+            "Watch Data Only (Add 1-Tap Check-In)",
+            "Using Apple Watch overnight metrics. Tap today's Sleep check-in to cross-check for HRV masking or light-sleep blind spots.",
+        )
+    if has_subj:
+        return (
+            "subjective_only",
+            "Check-In Only (Watch Sync Pending)",
+            "Using your subjective check-in and 24–72h workout decay until your next Apple Health export.zip drop.",
+        )
+    return (
+        "unverified",
+        "Estimated from Load Curve",
+        "No Watch export or check-in for this day yet. Estimated from your 24–72h climbing and finger recovery curves.",
+    )
+
+
+def _build_battery_plan_match(
+    s: int,
+    f: int,
+    n: int,
+    battery_score: int,
+    today_suggestion: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Compare today's or next planned session against the specific sub-tank it stresses."""
+    next_ps = None
+    if today_suggestion:
+        next_ps = today_suggestion.get("exact_match") or today_suggestion.get("next_upcoming")
+    if not next_ps:
+        if battery_score >= 70:
+            return {
+                "status": "green",
+                "session_label": "Open Day",
+                "advice": "All three tanks support quality climbing or finger strength today.",
+            }
+        if battery_score >= 45:
+            return {
+                "status": "modify",
+                "session_label": "Open Day",
+                "advice": "Moderate charge — keep climbing relaxed (low pump) and leave 2+ reps in reserve on edges.",
+            }
+        return {
+            "status": "swap",
+            "session_label": "Open Day",
+            "advice": "Low charge — rest, walk, or do gentle mobility today so your tanks refill.",
+        }
+
+    stype = str(next_ps.get("session_type") or "Endurance")
+    inc_finger = bool(next_ps.get("include_finger"))
+    label = f"{next_ps.get('weekday', '')} ({next_ps.get('date', '')[5:]}) · {stype}"
+    if inc_finger:
+        label += " + Finger"
+
+    if stype == "Power Endurance":
+        if f < 45 or battery_score < 45:
+            return {
+                "status": "swap",
+                "session_label": label,
+                "advice": f"Forearm tank is depleted ({f}%). Swap high-pump sets for easy low-pump ARC (Pump ≤ 3/10) or rest.",
+            }
+        if f < 65 or s < 58 or battery_score < 62:
+            return {
+                "status": "modify",
+                "session_label": label,
+                "advice": f"Forearm tank is moderate ({f}%). Trim 1 set, keep full 10–12 min rests, and stop before Pump 9/10.",
+            }
+        return {
+            "status": "green",
+            "session_label": label,
+            "advice": f"Forearm ({f}%) and Systemic ({s}%) tanks support full Power Endurance quality today.",
+        }
+
+    if stype == "Strength" or inc_finger:
+        if n < 45 or battery_score < 42:
+            return {
+                "status": "swap",
+                "session_label": label,
+                "advice": f"Finger & Power tank is low ({n}%). Skip heavy edge pulls or steep limit moves and favor light recovery.",
+            }
+        if n < 65 or s < 58:
+            return {
+                "status": "modify",
+                "session_label": label,
+                "advice": f"Finger tank is partial ({n}%). Reduce pickup load ~5%, extend rests to 3.5–4 min, and stop at crisp RIR 2–3.",
+            }
+        if stype == "Endurance" and inc_finger and f < 55:
+            return {
+                "status": "modify",
+                "session_label": label,
+                "advice": f"Fingers are ready ({n}%) for pickups, but Forearms are tired ({f}%): cap ARC at 1×20 min easy (Pump ≤ 3/10).",
+            }
+        return {
+            "status": "green",
+            "session_label": label,
+            "advice": f"Finger & Power tank ({n}%) supports crisp recruitment and planned load today.",
+        }
+
+    # Endurance
+    if s < 42 or battery_score < 38:
+        return {
+            "status": "swap",
+            "session_label": label,
+            "advice": f"Systemic charge is low ({s}%). Prioritize sleep and full rest today.",
+        }
+    if f < 55:
+        return {
+            "status": "modify",
+            "session_label": label,
+            "advice": f"Forearms are still recovering ({f}%). Keep climbing strictly easy (big holds, Pump ≤ 3/10, 1×20–24 min).",
+        }
+    return {
+        "status": "green",
+        "session_label": label,
+        "advice": f"Endurance fits today's tanks well (Systemic {s}%, Forearm {f}%) — focus on quiet feet and relaxed breathing.",
+    }
+
+
+def compute_daily_battery(
+    conn: sqlite3.Connection,
+    health: dict[str, Any] | None = None,
+    climbing: dict[str, Any] | None = None,
+    finger: list[dict[str, Any]] | None = None,
+    today_suggestion: dict[str, Any] | None = None,
+    target_date: str | None = None,
+) -> dict[str, Any]:
+    """Compute the 3-system Daily Climbing Battery (0-100%) and 4-quadrant Watch-vs-Check-In verification."""
+    from datetime import timedelta
+
+    health_data = health if health is not None else compute_health_readiness_series(conn, limit=None)
+    climbing_data = climbing if climbing is not None else compute_climbing_with_watch(conn)
+    finger_data = finger if finger is not None else enrich_finger_sessions(conn)
+
+    today_iso = target_date or date.today().isoformat()
+    today_d = date.fromisoformat(today_iso)
+    max_timeline_iso = (today_d + timedelta(days=30)).isoformat()
+
+    health_by_date: dict[str, dict[str, Any]] = {
+        r["date"]: r for r in (health_data.get("series") or [])
+    }
+    watch_dates_set = {
+        r["date"]
+        for r in (health_data.get("series") or [])
+        if r.get("sleep_total_min") is not None or r.get("hrv_effective_ms") is not None
+    }
+
+    climb_by_date: dict[str, list[dict[str, Any]]] = {}
+    for c in climbing_data.get("sessions") or []:
+        if c.get("date"):
+            climb_by_date.setdefault(c["date"], []).append(c)
+
+    finger_by_date: dict[str, list[dict[str, Any]]] = {}
+    for f in finger_data or []:
+        if f.get("date") and f.get("protocol_type") != "rest_skip":
+            finger_by_date.setdefault(f["date"], []).append(f)
+
+    checkins_by_date: dict[str, dict[str, Any]] = {}
+    try:
+        for r in conn.execute("SELECT * FROM daily_checkins ORDER BY date ASC").fetchall():
+            checkins_by_date[r["date"]] = dict(r)
+    except sqlite3.OperationalError:
+        pass
+
+    arc_hr_sessions = [
+        float(s["watch_hr_avg"])
+        for s in (climbing_data.get("sessions") or [])
+        if s.get("session_type") == "Endurance" and s.get("watch_hr_avg") is not None
+    ]
+    typical_arc_hr = _mean(arc_hr_sessions[-4:]) if arc_hr_sessions else None
+
+    active_dates = (
+        set(watch_dates_set)
+        | set(climb_by_date.keys())
+        | set(finger_by_date.keys())
+        | set(checkins_by_date.keys())
+    )
+    filtered_dates = sorted(d for d in active_dates if d <= max_timeline_iso)
+    if today_iso not in filtered_dates:
+        filtered_dates.append(today_iso)
+        filtered_dates.sort()
+
+    # Track rolling history during forward simulation
+    forearm_fatigue = 8.0
+    finger_fatigue = 6.0
+    prev_date_obj: date | None = None
+    prev_evening_battery: int | None = None
+
+    recent_watch_sys: list[float] = []
+    recent_hrv_vals: list[float] = []
+    recent_deep_vals: list[float] = []
+    recent_sleep_mins: list[float] = []
+    recent_bedtimes: list[str] = []
+
+    srpe_events: list[tuple[date, float]] = []
+    pe_dates_hist: list[date] = []
+    rated_feel_events: list[tuple[date, int]] = []
+    proto_pct_hist: dict[str, list[tuple[date, float]]] = {}
+
+    day_points: list[dict[str, Any]] = []
+    by_date: dict[str, dict[str, Any]] = {}
+
+    latest_watch_date = health_data.get("latest_date")
+
+    for d_str in filtered_dates:
+        d_obj = date.fromisoformat(d_str)
+        dt_days = (d_obj - prev_date_obj).days if prev_date_obj is not None else 1
+        dt_days = max(1, dt_days)
+
+        w_row = health_by_date.get(d_str)
+        has_watch = d_str in watch_dates_set and w_row is not None
+        ck_row = checkins_by_date.get(d_str)
+        c_rows = climb_by_date.get(d_str, [])
+        f_rows = finger_by_date.get(d_str, [])
+
+        # Resolve subjective morning check-in (explicit check-in takes priority over workout sleep_ok)
+        sleep_feeling: str | None = ck_row.get("sleep_feeling") if ck_row else None
+        forearm_feeling: str | None = ck_row.get("forearm_feeling") if ck_row else None
+        checkin_source: str | None = "morning_checkin" if (sleep_feeling or forearm_feeling) else None
+        if sleep_feeling is None:
+            workout_sleep_oks = [r.get("sleep_ok") for r in c_rows + f_rows if r.get("sleep_ok") is not None]
+            if workout_sleep_oks:
+                sleep_feeling = "ok" if workout_sleep_oks[-1] else "nok"
+                checkin_source = checkin_source or "workout_log"
+
+        # 1. Systemic & Sleep Tank (S)
+        watch_sys_raw: float | None = None
+        if has_watch and w_row is not None:
+            confidence = "exact_watch"
+            base = float(w_row.get("readiness_score") or w_row.get("sleep_score") or 75.0)
+            sys_val = base
+
+            deep_min = w_row.get("sleep_deep_min")
+            deep_avg = w_row.get("deep_60d_avg") or (_mean(recent_deep_vals[-60:]) if recent_deep_vals else None)
+            deep_low = w_row.get("deep_60d_low")
+            prev_deep = recent_deep_vals[-1] if recent_deep_vals else None
+            if deep_min is not None and deep_avg is not None:
+                sharp_drop = prev_deep is not None and prev_deep > 0 and deep_min <= 0.58 * prev_deep
+                if (deep_low is not None and deep_min < deep_low) or (sharp_drop and deep_min < deep_avg):
+                    sys_val -= 12.0
+                elif deep_min < 0.85 * deep_avg:
+                    sys_val -= 5.0
+                elif deep_min >= 1.05 * deep_avg:
+                    sys_val += 3.0
+
+            cur_hrv = w_row.get("hrv_effective_ms")
+            if cur_hrv is not None:
+                hrv_seq = recent_hrv_vals[-4:] + [float(cur_hrv)]
+                drop_streak = 0
+                for i in range(len(hrv_seq) - 1, 0, -1):
+                    if hrv_seq[i] < hrv_seq[i - 1] - 0.3:
+                        drop_streak += 1
+                    else:
+                        break
+                rise_streak = 0
+                for i in range(len(hrv_seq) - 1, 0, -1):
+                    if hrv_seq[i] > hrv_seq[i - 1] + 0.3:
+                        rise_streak += 1
+                    else:
+                        break
+                hrv_low = w_row.get("hrv_60d_low")
+                if drop_streak >= 3:
+                    sys_val -= 10.0
+                elif drop_streak == 2:
+                    sys_val -= 5.0
+                elif rise_streak >= 2 and (hrv_low is None or float(cur_hrv) >= float(hrv_low)):
+                    sys_val += 3.0
+
+            # Multi-night sleep debt & circadian shift
+            cur_slp = w_row.get("sleep_total_min")
+            if cur_slp is not None:
+                slp_win = recent_sleep_mins[-3:] + [float(cur_slp)]
+                slp_baseline = float(w_row.get("sleep_7d_avg_min") or 420.0)
+                debt_3d = sum(m - max(405.0, min(465.0, slp_baseline)) for m in slp_win[-3:])
+                if debt_3d < -150.0 or any(m < 270.0 for m in slp_win[-4:]):
+                    sys_val -= 6.0
+
+            cur_bt = w_row.get("bedtime_local")
+            if cur_bt and recent_bedtimes:
+                shifts = [
+                    _circular_clock_diff_min(cur_bt, prev_bt) or 0.0
+                    for prev_bt in recent_bedtimes[-3:]
+                ]
+                if max(shifts, default=0.0) >= 120.0:
+                    sys_val -= 5.0
+
+            watch_sys_raw = _clamp(sys_val, 15.0, 100.0)
+
+            # Subjective cross-check adjustment (catches HRV masking & light-sleep blind spots)
+            if sleep_feeling == "nok":
+                sys_val -= 9.0 if watch_sys_raw >= 72.0 else 4.0
+            elif sleep_feeling == "great":
+                sys_val += 3.0
+
+            s_score = int(round(_clamp(sys_val, 15.0, 100.0)))
+            recent_watch_sys.append(watch_sys_raw)
+            if cur_hrv is not None:
+                recent_hrv_vals.append(float(cur_hrv))
+            if deep_min is not None:
+                recent_deep_vals.append(float(deep_min))
+            if cur_slp is not None:
+                recent_sleep_mins.append(float(cur_slp))
+            if cur_bt:
+                recent_bedtimes.append(str(cur_bt))
+        else:
+            confidence = "estimated"
+            rolling_w = _mean(recent_watch_sys[-7:]) if recent_watch_sys else 78.0
+            sys_val = 0.65 * rolling_w + 0.35 * 78.0
+            if sleep_feeling == "great":
+                sys_val += 8.0
+            elif sleep_feeling == "nok":
+                sys_val -= 16.0
+            s_score = int(round(_clamp(sys_val, 20.0, 96.0)))
+
+        # 2. Overnight decay into morning of date d
+        sleep_repair_mult = 1.08 if s_score >= 82 else (1.0 if s_score >= 60 else 0.84)
+        tau_f = 2.35 if forearm_fatigue > 45.0 else 2.0
+        tau_n = 2.15
+        forearm_fatigue *= math.exp(-dt_days * sleep_repair_mult / tau_f)
+        finger_fatigue *= math.exp(-dt_days * sleep_repair_mult / tau_n)
+
+        # Rolling ACWR (7d acute / 28d chronic weekly avg)
+        cut_7 = d_obj - timedelta(days=6)
+        cut_28 = d_obj - timedelta(days=27)
+        srpe_events_28 = [(ed, ev) for ed, ev in srpe_events if cut_28 <= ed < d_obj]
+        acute_7 = sum(ev for ed, ev in srpe_events_28 if ed >= cut_7)
+        chronic_28 = sum(ev for _, ev in srpe_events_28) / 4.0
+        acwr = round(acute_7 / max(120.0, chronic_28), 2) if len(srpe_events_28) >= 1 else 0.0
+        acwr_pen = min(12.0, (acwr - 1.30) * 20.0) if (len(srpe_events_28) >= 4 and acwr > 1.30) else 0.0
+
+        # Lingering low Feeling Strong penalty from recent workouts (decays after 3+ rest days)
+        cut_5 = d_obj - timedelta(days=5)
+        recent_rated = [(ed, fv) for ed, fv in rated_feel_events if cut_5 <= ed < d_obj]
+        low_feel_recent = sum(1 for _, fv in recent_rated if fv <= 2)
+        days_since_rated = (d_obj - recent_rated[-1][0]).days if recent_rated else 99
+        if low_feel_recent >= 2 and days_since_rated <= 2:
+            feel_pen_f = 12.0
+            feel_pen_n = 7.0
+        else:
+            feel_pen_f = 0.0
+            feel_pen_n = 0.0
+
+        fc_mod_f = -12.0 if forearm_feeling == "sore" else (5.0 if forearm_feeling == "fresh" else 0.0)
+        fc_mod_n = -9.0 if forearm_feeling == "sore" else (4.0 if forearm_feeling == "fresh" else 0.0)
+
+        f_morning = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 12.0, 100.0)))
+        n_morning = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 15.0, 100.0)))
+        morning_battery = _bottleneck_battery_score(s_score, f_morning, n_morning)
+
+        overnight_recharge = (
+            max(0, morning_battery - prev_evening_battery)
+            if prev_evening_battery is not None
+            else 0
+        )
+
+        # 3. Same-day workout drain impulses (applied after morning snapshot)
+        day_f_drain = 0.0
+        day_n_drain = 0.0
+        day_has_workout = bool(c_rows or f_rows)
+        day_pe_seen = False
+
+        recent_3d_pe = sum(1 for pd in pe_dates_hist if 1 <= (d_obj - pd).days <= 3)
+
+        for c in c_rows:
+            stype = str(c.get("session_type") or "Endurance")
+            drill = str(c.get("drill_type") or "")
+            ending = str(c.get("session_ending") or "")
+            dur = _clamp(float(c.get("duration_min") or c.get("arc_minutes") or (45.0 if stype == "Strength" else 65.0)), 15.0, 180.0)
+            rpe = _clamp(float(c.get("rpe") or (5.5 if stype == "Endurance" else 7.5)), 2.0, 10.0)
+            pump = _clamp(
+                float(
+                    c.get("peak_pump")
+                    or (3.5 if stype == "Endurance" else (7.5 if stype == "Power Endurance" else 4.5))
+                ),
+                1.0,
+                10.0,
+            )
+            srpe = dur * rpe
+            srpe_events.append((d_obj, srpe))
+
+            pump_mult = 0.65 + 0.08 * pump + (0.28 if pump >= 8.0 else 0.0) + (0.20 if pump >= 9.5 else 0.0)
+            is_pe = stype == "Power Endurance" or drill in ("double_laps", "spray_circuit", "routes_2x4")
+            if is_pe:
+                pillar_f = 1.20
+                day_pe_seen = True
+            elif stype == "Strength":
+                pillar_f = 0.82
+            else:
+                pillar_f = 0.72 if pump <= 4.5 else 0.95
+
+            fail_pen = 6.0 if (ending == "Fell / Exhausted" or rpe >= 9.5 or pump >= 9.5) else 0.0
+            hr_avg = c.get("watch_hr_avg")
+            hr_pen = (
+                4.0
+                if (stype == "Endurance" and typical_arc_hr is not None and hr_avg is not None and float(hr_avg) >= typical_arc_hr + 8.0)
+                else 0.0
+            )
+            pe_stack_mult = 1.25 if (is_pe and recent_3d_pe >= 1) else 1.0
+            c_f_imp = _clamp((18.0 * (srpe / 600.0) * pump_mult * pillar_f + fail_pen + hr_pen) * pe_stack_mult, 6.0, 52.0)
+
+            if stype == "Strength":
+                c_n_imp = _clamp(20.0 * (rpe / 8.0), 12.0, 30.0)
+            elif is_pe:
+                c_n_imp = _clamp(10.0 * (rpe / 8.0), 6.0, 15.0)
+            else:
+                c_n_imp = 4.5
+
+            if c.get("feeling_strong") is not None:
+                fv = int(c["feeling_strong"])
+                rated_feel_events.append((d_obj, fv))
+                if fv <= 2:
+                    c_f_imp += 6.0
+                    c_n_imp += 4.0
+
+            day_f_drain += c_f_imp
+            day_n_drain += c_n_imp
+
+        if day_pe_seen:
+            pe_dates_hist.append(d_obj)
+
+        for f in f_rows:
+            proto = str(f.get("protocol_type") or "pickup_block")
+            pct = f.get("pct_bw")
+            hist = [pv for pd, pv in proto_pct_hist.get(proto, []) if (d_obj - pd).days <= 60]
+            ref_pct = max(hist) if hist else (44.0 if proto == "pickup_block" else 100.0)
+            if pct is not None:
+                proto_pct_hist.setdefault(proto, []).append((d_obj, float(pct)))
+
+            rel = _clamp((float(pct) / ref_pct) if (pct is not None and ref_pct > 0) else 0.85, 0.55, 1.15)
+            sets_v = float(f.get("sets") or 3)
+            reps_v = float(f.get("reps") or 4)
+            vol = _clamp((sets_v * reps_v) / 12.0, 0.35, 1.6)
+            rirs = [float(x) for x in (f.get("rir_left"), f.get("rir_right")) if x is not None]
+            min_rir = min(rirs) if rirs else 1.5
+            if min_rir <= 0.5:
+                rir_mult = 1.42
+            elif min_rir <= 1.0:
+                rir_mult = 1.20
+            elif min_rir <= 2.0:
+                rir_mult = 0.92
+            else:
+                rir_mult = 0.68
+
+            edge = f.get("edge_mm")
+            edge_mult = 1.12 if (edge is not None and float(edge) <= 8.0) else (1.0 if (edge is None or float(edge) <= 12.0) else 0.85)
+            f_n_imp = _clamp(21.0 * (rel ** 1.5) * vol * rir_mult * edge_mult, 5.0, 36.0)
+            f_f_imp = _clamp(0.28 * f_n_imp, 2.0, 10.0)
+            if f.get("feeling_strong") is not None:
+                fv = int(f["feeling_strong"])
+                rated_feel_events.append((d_obj, fv))
+                if fv <= 2:
+                    f_n_imp += 4.0
+
+            srpe_events.append((d_obj, 90.0 * rel))
+            day_f_drain += f_f_imp
+            day_n_drain += f_n_imp
+
+        forearm_fatigue = min(88.0, forearm_fatigue + day_f_drain)
+        finger_fatigue = min(85.0, finger_fatigue + day_n_drain)
+
+        f_evening = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 12.0, 100.0)))
+        n_evening = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 15.0, 100.0)))
+        evening_battery = _bottleneck_battery_score(s_score, f_evening, n_evening)
+        workout_drain = max(0, morning_battery - evening_battery) if day_has_workout else 0
+
+        ver_status, ver_label, ver_detail = _evaluate_watch_verification(
+            has_watch, watch_sys_raw, sleep_feeling, forearm_feeling
+        )
+
+        # Historical days display morning readiness; today reflects workout drain if already trained today
+        display_score = evening_battery if (d_str == today_iso and day_has_workout) else morning_battery
+        display_f = f_evening if (d_str == today_iso and day_has_workout) else f_morning
+        display_n = n_evening if (d_str == today_iso and day_has_workout) else n_morning
+        zone, zone_label, zone_color = _battery_zone(display_score)
+
+        limiting_key, limiting_label, limiting_val = min(
+            [
+                ("systemic", "Autonomic & Sleep", s_score),
+                ("forearm", "Forearm & Pump", display_f),
+                ("finger", "Finger & Power", display_n),
+            ],
+            key=lambda item: item[2],
+        )
+
+        pt = {
+            "date": d_str,
+            "score": display_score,
+            "morning_score": morning_battery,
+            "evening_score": evening_battery,
+            "overnight_recharge_pct": overnight_recharge,
+            "workout_drain_pct": workout_drain,
+            "systemic": s_score,
+            "forearm": display_f,
+            "finger": display_n,
+            "zone": zone,
+            "zone_label": zone_label,
+            "zone_color": zone_color,
+            "limiting_tank": limiting_key,
+            "limiting_label": limiting_label,
+            "limiting_score": limiting_val,
+            "confidence": confidence,
+            "acwr": acwr,
+            "has_workout": day_has_workout,
+            "watch_sys_raw": round(watch_sys_raw, 1) if watch_sys_raw is not None else None,
+            "checkin_sleep": sleep_feeling,
+            "checkin_forearm": forearm_feeling,
+            "checkin_source": checkin_source,
+            "verification_status": ver_status,
+            "verification_label": ver_label,
+            "verification_detail": ver_detail,
+        }
+        day_points.append(pt)
+        by_date[d_str] = pt
+
+        prev_date_obj = d_obj
+        prev_evening_battery = evening_battery
+
+    today_pt = by_date.get(today_iso) or day_points[-1]
+    days_since_watch = (
+        (date.fromisoformat(today_iso) - date.fromisoformat(latest_watch_date)).days
+        if latest_watch_date
+        else None
+    )
+
+    plan_match = _build_battery_plan_match(
+        today_pt["systemic"],
+        today_pt["forearm"],
+        today_pt["finger"],
+        today_pt["score"],
+        today_suggestion,
+    )
+
+    # Latest day that had both Watch data and subjective check-in (for verification card)
+    latest_verified = next(
+        (
+            p
+            for p in reversed(day_points)
+            if p["verification_status"]
+            in ("aligned_ready", "masked_fatigue", "watch_dip_feel_good", "aligned_strained")
+        ),
+        None,
+    )
+
+    recent_checkins = [
+        {
+            "date": ck["date"],
+            "sleep_feeling": ck.get("sleep_feeling"),
+            "forearm_feeling": ck.get("forearm_feeling"),
+            "verification_status": by_date.get(ck["date"], {}).get("verification_status"),
+            "verification_label": by_date.get(ck["date"], {}).get("verification_label"),
+        }
+        for ck in sorted(checkins_by_date.values(), key=lambda x: x["date"], reverse=True)[:10]
+    ]
+
+    # Rolling 14d alignment stats for Watch vs. Subjective verification
+    verified_counts: dict[str, int] = {
+        "aligned_ready": 0,
+        "masked_fatigue": 0,
+        "watch_dip_feel_good": 0,
+        "aligned_strained": 0,
+    }
+    for p in day_points[-30:]:
+        st = p["verification_status"]
+        if st in verified_counts:
+            verified_counts[st] += 1
+
+    today_checkin = checkins_by_date.get(today_iso)
+    today_payload = {
+        **today_pt,
+        "latest_watch_date": latest_watch_date,
+        "days_since_watch": days_since_watch,
+        "tanks": [
+            {
+                "id": "systemic",
+                "label": "Autonomic & Sleep",
+                "score": today_pt["systemic"],
+                "recovery_window": "~12–24h",
+                "detail": (
+                    "Exact Watch sleep stages, HRV slope & RHR"
+                    if today_pt["confidence"] == "exact_watch"
+                    else f"Estimated from 60d Watch baseline ({days_since_watch}d ago) + check-in"
+                    if days_since_watch is not None
+                    else "Estimated from check-in & baseline"
+                ),
+            },
+            {
+                "id": "forearm",
+                "label": "Forearm & Pump",
+                "score": today_pt["forearm"],
+                "recovery_window": "~36–72h",
+                "detail": (
+                    f"ACWR load ratio {today_pt['acwr']:.2f}"
+                    + (f" · Workout drain −{today_pt['workout_drain_pct']}%" if today_pt["workout_drain_pct"] > 0 else "")
+                ),
+            },
+            {
+                "id": "finger",
+                "label": "Finger & Power",
+                "score": today_pt["finger"],
+                "recovery_window": "~36–72h",
+                "detail": "Weighted by %BW load, RIR proximity, edge depth & steep strength days",
+            },
+        ],
+        "plan_match": plan_match,
+        "checkin_today": {
+            "date": today_iso,
+            "sleep_feeling": today_checkin.get("sleep_feeling") if today_checkin else None,
+            "forearm_feeling": today_checkin.get("forearm_feeling") if today_checkin else None,
+        },
+        "latest_verified": latest_verified,
+        "verified_counts_30d": verified_counts,
+    }
+
+    return {
+        "today": today_payload,
+        "series": day_points,
+        "recent_days": day_points[-14:],
+        "by_date": by_date,
+        "recent_checkins": recent_checkins,
+        "methodology_short": (
+            "Weakest-link 3-system model (0.65×weighted + 0.35×min): Autonomic & Sleep (Watch stages/HRV/RHR + check-in), "
+            "Forearm & Pump (duration×RPE×pump decay), and Finger & Power (%BW×volume×RIR decay)."
+        ),
+    }
+
+
 def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
     # Return full health series so Bevel-style 30D / 3M / 6M / 1Y / Max switching is instant
     health = compute_health_readiness_series(conn, limit=None)
@@ -1463,6 +2145,34 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         for r in conn.execute("SELECT * FROM coach_memory WHERE active = 1 ORDER BY id ASC").fetchall()
     ]
     recovery_insights = compute_recovery_insights(health, climbing, finger)
+    daily_battery = compute_daily_battery(
+        conn,
+        health=health,
+        climbing=climbing,
+        finger=finger,
+        today_suggestion=program["today_suggestion"],
+    )
+    bat_by_date = daily_battery["by_date"]
+    for h_row in health["series"]:
+        bp = bat_by_date.get(h_row["date"])
+        if bp:
+            h_row["battery_score"] = bp["score"]
+            h_row["battery_systemic"] = bp["systemic"]
+            h_row["battery_forearm"] = bp["forearm"]
+            h_row["battery_finger"] = bp["finger"]
+            h_row["battery_zone"] = bp["zone"]
+            h_row["checkin_sleep"] = bp["checkin_sleep"]
+            h_row["checkin_forearm"] = bp["checkin_forearm"]
+            h_row["verification_status"] = bp["verification_status"]
+            h_row["verification_label"] = bp["verification_label"]
+    for n_row in recovery_insights.get("recent_nights") or []:
+        bp = bat_by_date.get(n_row["date"])
+        if bp:
+            n_row["battery_score"] = bp["score"]
+            n_row["checkin_sleep"] = bp["checkin_sleep"]
+            n_row["checkin_forearm"] = bp["checkin_forearm"]
+            n_row["verification_status"] = bp["verification_status"]
+            n_row["verification_label"] = bp["verification_label"]
 
     pickups_10 = [f for f in finger if f["protocol_type"] == "pickup_block" and f["edge_mm"] == 10 and f["weight_kg"] is not None]
     pickups_8 = [f for f in finger if f["protocol_type"] == "pickup_block" and f["edge_mm"] == 8 and f["weight_kg"] is not None]
@@ -1523,6 +2233,12 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "watch_reminder": watch_reminder,
         "health": health,
         "recovery_insights": recovery_insights,
+        "daily_battery": {
+            "today": daily_battery["today"],
+            "recent_days": daily_battery["recent_days"],
+            "recent_checkins": daily_battery["recent_checkins"],
+            "methodology_short": daily_battery["methodology_short"],
+        },
         "weekly": weekly,
         "today_suggestion": program["today_suggestion"],
         "recent_climbing": climbing["sessions"][-10:][::-1],

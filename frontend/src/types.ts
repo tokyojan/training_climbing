@@ -29,6 +29,107 @@ export interface DailyHealthRow {
   deep_60d_avg?: number | null;
   deep_60d_low?: number | null;
   deep_60d_high?: number | null;
+  battery_score?: number;
+  battery_systemic?: number;
+  battery_forearm?: number;
+  battery_finger?: number;
+  battery_zone?: 'peak' | 'ready' | 'moderate' | 'recharge';
+  checkin_sleep?: SleepFeeling | null;
+  checkin_forearm?: ForearmFeeling | null;
+  verification_status?: BatteryVerificationStatus;
+  verification_label?: string;
+}
+
+export type SleepFeeling = 'nok' | 'ok' | 'great';
+export type ForearmFeeling = 'sore' | 'normal' | 'fresh';
+export type BatteryVerificationStatus =
+  | 'aligned_ready'
+  | 'masked_fatigue'
+  | 'watch_dip_feel_good'
+  | 'aligned_strained'
+  | 'watch_only'
+  | 'subjective_only'
+  | 'unverified';
+
+export interface DailyCheckinRow {
+  date: string;
+  sleep_feeling: SleepFeeling | null;
+  forearm_feeling: ForearmFeeling | null;
+  notes?: string;
+  source?: string;
+  updated_at?: string;
+}
+
+export interface BatteryTankScore {
+  id: 'systemic' | 'forearm' | 'finger';
+  label: string;
+  score: number;
+  recovery_window: string;
+  detail: string;
+}
+
+export interface BatteryPlanMatch {
+  status: 'green' | 'modify' | 'swap';
+  session_label: string;
+  advice: string;
+}
+
+export interface DailyBatteryDayPoint {
+  date: string;
+  score: number;
+  morning_score: number;
+  evening_score: number;
+  overnight_recharge_pct: number;
+  workout_drain_pct: number;
+  systemic: number;
+  forearm: number;
+  finger: number;
+  zone: 'peak' | 'ready' | 'moderate' | 'recharge';
+  zone_label: string;
+  zone_color: 'green' | 'emerald' | 'amber' | 'red';
+  limiting_tank: 'systemic' | 'forearm' | 'finger';
+  limiting_label: string;
+  limiting_score: number;
+  confidence: 'exact_watch' | 'estimated';
+  acwr: number;
+  has_workout: boolean;
+  watch_sys_raw: number | null;
+  checkin_sleep: SleepFeeling | null;
+  checkin_forearm: ForearmFeeling | null;
+  checkin_source: string | null;
+  verification_status: BatteryVerificationStatus;
+  verification_label: string;
+  verification_detail: string;
+}
+
+export interface DailyBatteryToday extends DailyBatteryDayPoint {
+  latest_watch_date: string | null;
+  days_since_watch: number | null;
+  tanks: BatteryTankScore[];
+  plan_match: BatteryPlanMatch;
+  checkin_today: {
+    date: string;
+    sleep_feeling: SleepFeeling | null;
+    forearm_feeling: ForearmFeeling | null;
+  };
+  latest_verified: DailyBatteryDayPoint | null;
+  verified_counts_30d: Record<
+    'aligned_ready' | 'masked_fatigue' | 'watch_dip_feel_good' | 'aligned_strained',
+    number
+  >;
+}
+
+export interface DailyBatteryPayload {
+  today: DailyBatteryToday;
+  recent_days: DailyBatteryDayPoint[];
+  recent_checkins?: Array<{
+    date: string;
+    sleep_feeling: SleepFeeling | null;
+    forearm_feeling: ForearmFeeling | null;
+    verification_status?: BatteryVerificationStatus;
+    verification_label?: string;
+  }>;
+  methodology_short: string;
 }
 
 export interface FingerSession {
@@ -314,6 +415,11 @@ export interface RecoveryNightRow {
   rhr_status: 'good' | 'high';
   resp_rate: number | null;
   workout: RecoveryNightWorkout | null;
+  battery_score?: number;
+  checkin_sleep?: SleepFeeling | null;
+  checkin_forearm?: ForearmFeeling | null;
+  verification_status?: BatteryVerificationStatus;
+  verification_label?: string;
 }
 
 export interface RecoveryInsights {
@@ -357,6 +463,7 @@ export interface DashboardPayload {
     days_since_sync: number | null;
   };
   recovery_insights?: RecoveryInsights;
+  daily_battery?: DailyBatteryPayload;
   weekly: {
     current_week_code: string;
     days_to_goal: number | null;

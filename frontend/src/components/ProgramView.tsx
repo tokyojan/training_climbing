@@ -233,11 +233,19 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
     } catch {
       // fall back to program-only export if health fetch fails
     }
+    let dailyCheckins: Array<Record<string, unknown>> = [];
+    try {
+      const ck = await api.getCheckins();
+      dailyCheckins = ck.checkins.slice(0, 45).reverse() as unknown as Array<Record<string, unknown>>;
+    } catch {
+      // ignore if check-ins unavailable
+    }
     return {
       schema: 'climblog-bundle-v1',
       exported_at: new Date().toISOString(),
       weeks: program.weeks,
       daily_health: dailyHealth,
+      daily_checkins: dailyCheckins,
     };
   };
 

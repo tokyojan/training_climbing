@@ -18,6 +18,7 @@ from typing import Any
 
 from app.analytics import (
     compute_climbing_with_watch,
+    compute_daily_battery,
     compute_health_readiness_series,
     compute_weekly_summary_and_plan,
     enrich_finger_sessions,
@@ -219,6 +220,12 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
     climbing = compute_climbing_with_watch(conn)
     weekly = compute_weekly_summary_and_plan(conn)
     program = get_program_payload(conn)
+    battery = compute_daily_battery(
+        conn,
+        climbing=climbing,
+        finger=finger,
+        today_suggestion=program["today_suggestion"],
+    )
     memories = [
         dict(r)
         for r in conn.execute("SELECT category, content FROM coach_memory WHERE active = 1 ORDER BY id ASC").fetchall()
@@ -234,6 +241,33 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
     if health["baselines"].get("latest_body_mass_kg"):
         lines.append(f"- Latest Body Mass: **{health['baselines']['latest_body_mass_kg']} kg**")
     lines.append("- Feeling Strong Scale: 1 = Terrible, 2 = Low, 3 = Normal, 4 = Strong, 5 = Top shape")
+
+    bt = battery["today"]
+    conf_lbl = "Watch + Logs" if bt["confidence"] == "exact_watch" else f"Live Estimate (Watch {bt['days_since_watch']}d ago)" if bt["days_since_watch"] is not None else "Live Estimate"
+    lines.append("\n## DAILY CLIMBING BATTERY & WATCH-VS-FEEL VERIFICATION")
+    lines.append(
+        f"- Today (`{bt['date']}`): **Battery {bt['score']}%** ({bt['zone_label']}) | Mode: {conf_lbl} | "
+        f"Morning={bt['morning_score']}%, Recharge=+{bt['overnight_recharge_pct']}%, WorkoutDrain=-{bt['workout_drain_pct']}%"
+    )
+    lines.append(
+        f"- 3 Sub-Tanks: Autonomic & Sleep = **{bt['systemic']}%**, Forearm & Pump = **{bt['forearm']}%**, "
+        f"Finger & Power = **{bt['finger']}%** | Limiting Tank: **{bt['limiting_label']}** | 7d/28d ACWR: **{bt['acwr']:.2f}**"
+    )
+    lines.append(f"- Watch vs. Feel Check: **{bt['verification_label']}** — {bt['verification_detail']}")
+    if bt.get("latest_verified") and bt["latest_verified"]["date"] != bt["date"]:
+        lv = bt["latest_verified"]
+        lines.append(
+            f"- Latest Verified Day (`{lv['date']}`): {lv['verification_label']} "
+            f"(WatchSys={lv['watch_sys_raw']}, SleepCheckIn={lv['checkin_sleep']}, ForearmCheckIn={lv['checkin_forearm'] or '-'})"
+        )
+    lines.append(f"- Today's Plan Match ({bt['plan_match']['session_label']}): [{bt['plan_match']['status'].upper()}] {bt['plan_match']['advice']}")
+    recent_cks = battery.get("recent_checkins") or []
+    if recent_cks:
+        ck_str = ", ".join(
+            f"{c['date']}(sleep={c['sleep_feeling'] or '-'},arm={c['forearm_feeling'] or '-'},ver={c['verification_status'] or '-'})"
+            for c in recent_cks[:7]
+        )
+        lines.append(f"- Recent 1-Tap Morning Check-Ins: {ck_str}")
 
     lines.append("\n## 1. ATHLETE BOUNDARIES, 6-PATHWAY PRINCIPLES & MEMORY")
     for m in memories:

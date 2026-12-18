@@ -724,7 +724,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v10" in docs_sw
+    assert "climblog-pwa-v11" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html
@@ -901,3 +901,120 @@ def test_code_review_regressions(tmp_path: Path) -> None:
             is None
         )
         assert conn.execute("SELECT status FROM program_sessions WHERE id = 'prog-wk2705-tuesday'").fetchone()["status"] == "planned"
+
+
+def test_daily_battery_and_checkin_verification(tmp_path: Path) -> None:
+    from app.analytics import compute_daily_battery
+
+    # 1. API round-trip: dashboard daily_battery, check-in create/update/clear, bundle export, AI Coach context
+    test_day = "2026-12-18"
+    with TestClient(app) as client:
+        try:
+            r_dash = client.get("/api/dashboard")
+            assert r_dash.status_code == 200
+            dj = r_dash.json()
+            assert "daily_battery" in dj
+            bt = dj["daily_battery"]["today"]
+            assert 10 <= bt["score"] <= 100
+            assert len(bt["tanks"]) == 3
+            assert {t["id"] for t in bt["tanks"]} == {"systemic", "forearm", "finger"}
+            assert "plan_match" in bt and "acwr" in bt
+            assert any("battery_score" in r for r in dj["health"]["series"])
+
+            r_ck_set = client.post(
+                "/api/checkins",
+                json={"date": test_day, "sleep_feeling": "nok", "forearm_feeling": "sore"},
+            )
+            assert r_ck_set.status_code == 200
+            assert r_ck_set.json()["checkin"]["sleep_feeling"] == "nok"
+            assert r_ck_set.json()["checkin"]["forearm_feeling"] == "sore"
+
+            # Partial update keeps sleep_feeling intact
+            r_ck_part = client.post(
+                "/api/checkins",
+                json={"date": test_day, "forearm_feeling": "fresh"},
+            )
+            assert r_ck_part.status_code == 200
+            assert r_ck_part.json()["checkin"]["sleep_feeling"] == "nok"
+            assert r_ck_part.json()["checkin"]["forearm_feeling"] == "fresh"
+
+            r_bundle = client.get("/api/sync/bundle")
+            assert r_bundle.status_code == 200
+            b_json = r_bundle.json()
+            assert "daily_checkins" in b_json
+            assert "daily_battery" in b_json
+
+            r_ctx = client.get("/api/coach/context")
+            assert r_ctx.status_code == 200
+            assert "DAILY CLIMBING BATTERY" in r_ctx.json()["context_markdown"]
+
+            # Clearing both fields removes the row
+            r_clear = client.post(
+                "/api/checkins",
+                json={"date": test_day, "sleep_feeling": "", "forearm_feeling": ""},
+            )
+            assert r_clear.status_code == 200
+            assert r_clear.json()["checkin"] is None
+        finally:
+            with db_session(DEFAULT_DB_PATH) as clean_conn:
+                clean_conn.execute("DELETE FROM daily_checkins WHERE date = ?", (test_day,))
+
+    # 2. Isolated 4-quadrant verification & phone check-in JSON sync
+    iso_db = tmp_path / "battery_iso.db"
+    init_db(iso_db)
+    inbox = tmp_path / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+    with db_session(iso_db) as conn:
+        for d_str, sleep_min, deep_min, hrv in [
+            ("2026-12-15", 465.0, 75.0, 55.0),  # Watch Good
+            ("2026-12-16", 465.0, 78.0, 56.0),  # Watch Good
+            ("2026-12-17", 250.0, 20.0, 28.0),  # Watch Low
+            ("2026-12-18", 240.0, 15.0, 25.0),  # Watch Low
+        ]:
+            upsert_daily_health(
+                conn,
+                [
+                    {
+                        "date": d_str,
+                        "sleep_total_min": sleep_min,
+                        "sleep_deep_min": deep_min,
+                        "sleep_rem_min": 95.0,
+                        "sleep_core_min": max(60.0, sleep_min - deep_min - 95.0),
+                        "sleep_awake_min": 8.0,
+                        "sleep_score": None,
+                        "sleep_source": "Apple Watch",
+                        "bedtime_local": "23:00",
+                        "wake_local": "06:45",
+                        "timezone": "+0100",
+                        "hrv_ms": hrv,
+                        "hrv_overnight_ms": hrv,
+                        "rhr_bpm": 62.0 if hrv > 40 else 72.0,
+                        "resp_rate": 15.0,
+                        "body_mass_kg": 72.0,
+                        "body_fat_pct": None,
+                        "lean_mass_kg": None,
+                    }
+                ],
+            )
+        (inbox / "gym-log-checkins.json").write_text(
+            json.dumps(
+                {
+                    "schema": "climblog-pwa-v3",
+                    "entries": [],
+                    "daily_checkins": [
+                        {"date": "2026-12-15", "sleep_feeling": "ok", "updated_at": "2026-12-15T07:30:00Z"},
+                        {"date": "2026-12-16", "sleep_feeling": "nok", "updated_at": "2026-12-16T07:30:00Z"},
+                        {"date": "2026-12-17", "sleep_feeling": "ok", "updated_at": "2026-12-17T07:30:00Z"},
+                        {"date": "2026-12-18", "sleep_feeling": "nok", "updated_at": "2026-12-18T07:30:00Z"},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        sync_res = sync_all_sources(conn, project_root=tmp_path, inbox_dir=inbox)
+        assert sync_res["checkins_upserted"] == 4
+        bat = compute_daily_battery(conn, target_date="2026-12-18")
+        assert bat["by_date"]["2026-12-15"]["verification_status"] == "aligned_ready"
+        assert bat["by_date"]["2026-12-16"]["verification_status"] == "masked_fatigue"
+        assert bat["by_date"]["2026-12-17"]["verification_status"] == "watch_dip_feel_good"
+        assert bat["by_date"]["2026-12-18"]["verification_status"] == "aligned_strained"

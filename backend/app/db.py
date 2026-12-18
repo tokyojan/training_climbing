@@ -244,6 +244,15 @@ CREATE TABLE IF NOT EXISTS deleted_pwa_sessions (
     deleted_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS daily_checkins (
+    date TEXT PRIMARY KEY,
+    sleep_feeling TEXT,
+    forearm_feeling TEXT,
+    notes TEXT,
+    source TEXT DEFAULT 'app',
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_watch_workouts_date ON watch_workouts(date);
 CREATE INDEX IF NOT EXISTS idx_finger_sessions_date ON finger_sessions(date);
 CREATE INDEX IF NOT EXISTS idx_climbing_sessions_date ON climbing_sessions(date);
@@ -694,3 +703,120 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
         """,
         (key, value),
     )
+
+
+def normalize_sleep_feeling(val: Any) -> str | None:
+    """Normalize morning sleep/energy check-in into 'nok', 'ok', 'great', or None."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return "ok" if val else "nok"
+    if isinstance(val, (int, float)):
+        iv = int(round(val))
+        if iv <= 0:
+            return "nok"
+        if iv == 1:
+            return "ok"
+        return "great"
+    s = str(val).strip().lower()
+    if not s:
+        return None
+    if s in ("nok", "poor", "tired", "bad", "0", "false", "no"):
+        return "nok"
+    if s in ("ok", "rested", "normal", "good", "1", "true", "yes"):
+        return "ok"
+    if s in ("great", "fresh", "energized", "excellent", "2"):
+        return "great"
+    return None
+
+
+def normalize_forearm_feeling(val: Any) -> str | None:
+    """Normalize morning forearm/finger feel check-in into 'sore', 'normal', 'fresh', or None."""
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if not s:
+        return None
+    if s in ("sore", "fatigued", "tight", "heavy", "tired", "0"):
+        return "sore"
+    if s in ("normal", "ok", "steady", "1"):
+        return "normal"
+    if s in ("fresh", "snappy", "strong", "rested", "great", "2"):
+        return "fresh"
+    return None
+
+
+def upsert_daily_checkins(
+    conn: sqlite3.Connection,
+    rows: Iterable[dict[str, Any]],
+    allow_null_overwrite: bool = False,
+) -> int:
+    """Upsert optional 1-tap morning check-in rows (sleep_feeling & forearm_feeling)."""
+    from datetime import date as dt_date
+
+    now = utc_now_iso()
+    count = 0
+    for r in rows:
+        raw_date = str(r.get("date") or "").strip()[:10]
+        try:
+            day_str = dt_date.fromisoformat(raw_date).isoformat()
+        except ValueError:
+            continue
+        sleep_f = normalize_sleep_feeling(r.get("sleep_feeling"))
+        forearm_f = normalize_forearm_feeling(r.get("forearm_feeling"))
+        notes = str(r.get("notes") or "").strip()
+        source = str(r.get("source") or "app").strip() or "app"
+        updated_at = str(r.get("updated_at") or "").strip() or now
+
+        if allow_null_overwrite:
+            if sleep_f is None and forearm_f is None and not notes:
+                conn.execute("DELETE FROM daily_checkins WHERE date = ?", (day_str,))
+                count += 1
+                continue
+            conn.execute(
+                """
+                INSERT INTO daily_checkins (date, sleep_feeling, forearm_feeling, notes, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    sleep_feeling = excluded.sleep_feeling,
+                    forearm_feeling = excluded.forearm_feeling,
+                    notes = excluded.notes,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                """,
+                (day_str, sleep_f, forearm_f, notes, source, updated_at),
+            )
+            count += 1
+        else:
+            if sleep_f is None and forearm_f is None and not notes:
+                continue
+            conn.execute(
+                """
+                INSERT INTO daily_checkins (date, sleep_feeling, forearm_feeling, notes, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(date) DO UPDATE SET
+                    sleep_feeling = CASE
+                        WHEN excluded.updated_at >= daily_checkins.updated_at
+                        THEN COALESCE(excluded.sleep_feeling, daily_checkins.sleep_feeling)
+                        ELSE COALESCE(daily_checkins.sleep_feeling, excluded.sleep_feeling)
+                    END,
+                    forearm_feeling = CASE
+                        WHEN excluded.updated_at >= daily_checkins.updated_at
+                        THEN COALESCE(excluded.forearm_feeling, daily_checkins.forearm_feeling)
+                        ELSE COALESCE(daily_checkins.forearm_feeling, excluded.forearm_feeling)
+                    END,
+                    notes = CASE
+                        WHEN excluded.updated_at >= daily_checkins.updated_at AND excluded.notes != ''
+                        THEN excluded.notes
+                        ELSE daily_checkins.notes
+                    END,
+                    source = CASE
+                        WHEN excluded.updated_at >= daily_checkins.updated_at THEN excluded.source
+                        ELSE daily_checkins.source
+                    END,
+                    updated_at = MAX(daily_checkins.updated_at, excluded.updated_at)
+                """,
+                (day_str, sleep_f, forearm_f, notes, source, updated_at),
+            )
+            count += 1
+    return count

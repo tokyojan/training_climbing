@@ -105,6 +105,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({ open, onClose, onSynced })
           (Array.isArray((parsed as Record<string, unknown>).entries) ||
             Array.isArray((parsed as Record<string, unknown>).deleted_ids) ||
             Array.isArray((parsed as Record<string, unknown>).deleted_entries) ||
+            Array.isArray((parsed as Record<string, unknown>).daily_checkins) ||
             (parsed as Record<string, unknown>).type === 'finger' ||
             (parsed as Record<string, unknown>).type === 'climbing'));
       const obj = !Array.isArray(parsed) && parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;

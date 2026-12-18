@@ -21,6 +21,7 @@ from app.db import (
     seed_coach_memory_if_empty,
     set_setting,
     upsert_climbing_sessions,
+    upsert_daily_checkins,
     upsert_daily_health,
     upsert_finger_sessions,
     upsert_planned_schedule,
@@ -43,6 +44,7 @@ from app.parsers.pwa_json import (
     apply_pwa_deletions,
     filter_out_tombstoned_pwa_rows,
     mark_matching_program_sessions,
+    parse_daily_checkins_payload,
     parse_pwa_payload,
 )
 from app.parsers.textclipping import extract_text_from_file, pull_apple_note_macos
@@ -93,11 +95,12 @@ def ensure_shared_icloud_inbox(conn: sqlite3.Connection) -> tuple[Path | None, s
 
 
 def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build combined program + recent Apple Watch health bundle for iPhone sync."""
-    from app.analytics import compute_health_readiness_series, get_program_payload
+    """Build combined program + recent Apple Watch health + check-ins + battery bundle for iPhone sync."""
+    from app.analytics import compute_daily_battery, compute_health_readiness_series, get_program_payload
 
     prog = get_program_payload(conn)
     health = compute_health_readiness_series(conn, limit=45)
+    battery = compute_daily_battery(conn)
     compact_days = [
         {
             "date": r["date"],
@@ -117,11 +120,24 @@ def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         }
         for r in health.get("series", [])
     ]
+    checkin_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT date, sleep_feeling, forearm_feeling, notes, source, updated_at FROM daily_checkins ORDER BY date DESC LIMIT 45"
+        ).fetchall()
+    ][::-1]
+    compact_battery = {
+        "today": battery.get("today"),
+        "recent_days": battery.get("recent_days", [])[-14:],
+        "methodology_short": battery.get("methodology_short"),
+    }
     return {
         "schema": "climblog-bundle-v1",
         "exported_at": utc_now_iso(),
         "weeks": prog.get("weeks", []),
         "daily_health": compact_days,
+        "daily_checkins": checkin_rows,
+        "daily_battery": compact_battery,
     }
 
 
@@ -148,6 +164,17 @@ def _is_workout_pwa_json(parsed_json: Any) -> bool:
             return True
     elif isinstance(parsed_json, list):
         return any(isinstance(x, dict) and x.get("type") in ("finger", "climbing") for x in parsed_json)
+    return False
+
+
+def _has_daily_checkins_json(parsed_json: Any) -> bool:
+    if isinstance(parsed_json, dict):
+        if isinstance(parsed_json.get("daily_checkins"), list):
+            return True
+        if parsed_json.get("schema") == "climblog-checkin-v1":
+            return True
+    elif isinstance(parsed_json, list):
+        return any(isinstance(x, dict) and ("sleep_feeling" in x or "forearm_feeling" in x) for x in parsed_json)
     return False
 
 
@@ -381,6 +408,7 @@ def sync_all_sources(
         "finger_upserted": 0,
         "climbing_deleted": 0,
         "finger_deleted": 0,
+        "checkins_upserted": 0,
         "health_days_upserted": 0,
         "workouts_upserted": 0,
         "schedule_upserted": 0,
@@ -443,6 +471,12 @@ def sync_all_sources(
                         totals["workouts_upserted"] += wc
                         if dc > 0 or wc > 0 or not summary_parts:
                             summary_parts.append(f"health_days={dc}, workouts={wc}")
+                    if _has_daily_checkins_json(parsed_json):
+                        ck_rows = parse_daily_checkins_payload(parsed_json)
+                        ck_cnt = upsert_daily_checkins(conn, ck_rows, allow_null_overwrite=False)
+                        totals["checkins_upserted"] += ck_cnt
+                        if ck_cnt > 0 or not summary_parts:
+                            summary_parts.append(f"checkins={ck_cnt}")
                     summary = "; ".join(summary_parts) if summary_parts else "ignored unrecognized json"
 
             elif suffix in (".textclipping", ".txt", ".md"):

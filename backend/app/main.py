@@ -32,6 +32,7 @@ from app.ai_coach import (
 )
 from app.analytics import (
     compute_climbing_with_watch,
+    compute_daily_battery,
     compute_health_readiness_series,
     compute_watch_sync_reminder,
     enrich_finger_sessions,
@@ -45,8 +46,11 @@ from app.db import (
     db_session,
     get_setting,
     init_db,
+    normalize_forearm_feeling,
+    normalize_sleep_feeling,
     set_setting,
     upsert_climbing_sessions,
+    upsert_daily_checkins,
     upsert_daily_health,
     upsert_finger_sessions,
     upsert_program_weeks,
@@ -235,6 +239,13 @@ class ProgramApplyRequest(BaseModel):
     proposed_weeks: list[dict[str, Any]]
     summary: str = "AI Program Adaptation"
     model_used: str = "AI Coach"
+
+
+class DailyCheckinUpsertRequest(BaseModel):
+    date: str
+    sleep_feeling: str | None = None
+    forearm_feeling: str | None = None
+    notes: str | None = None
 
 
 @app.get("/api/healthcheck")
@@ -572,6 +583,84 @@ def api_delete_memory(memory_id: int) -> dict[str, bool]:
     with db_session(DEFAULT_DB_PATH) as conn:
         conn.execute("UPDATE coach_memory SET active = 0 WHERE id = ?", (memory_id,))
         return {"deleted": True}
+
+
+@app.get("/api/checkins")
+def api_get_checkins() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT date, sleep_feeling, forearm_feeling, notes, source, updated_at FROM daily_checkins ORDER BY date DESC LIMIT 90"
+            ).fetchall()
+        ]
+        return {"checkins": rows}
+
+
+@app.post("/api/checkins")
+def api_upsert_checkin(req: DailyCheckinUpsertRequest) -> dict[str, Any]:
+    from datetime import date as dt_date
+
+    raw_date = req.date.strip()[:10]
+    try:
+        day_str = dt_date.fromisoformat(raw_date).isoformat()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid check-in date: {req.date}") from exc
+
+    with db_session(DEFAULT_DB_PATH) as conn:
+        existing = conn.execute(
+            "SELECT * FROM daily_checkins WHERE date = ?", (day_str,)
+        ).fetchone()
+
+        if req.sleep_feeling is None:
+            resolved_sleep = existing["sleep_feeling"] if existing else None
+        elif req.sleep_feeling.strip() == "":
+            resolved_sleep = None
+        else:
+            resolved_sleep = normalize_sleep_feeling(req.sleep_feeling)
+            if resolved_sleep is None:
+                raise HTTPException(status_code=400, detail=f"Invalid sleep_feeling: {req.sleep_feeling}")
+
+        if req.forearm_feeling is None:
+            resolved_forearm = existing["forearm_feeling"] if existing else None
+        elif req.forearm_feeling.strip() == "":
+            resolved_forearm = None
+        else:
+            resolved_forearm = normalize_forearm_feeling(req.forearm_feeling)
+            if resolved_forearm is None:
+                raise HTTPException(status_code=400, detail=f"Invalid forearm_feeling: {req.forearm_feeling}")
+
+        resolved_notes = (
+            req.notes.strip()
+            if req.notes is not None
+            else (existing["notes"] if existing and existing["notes"] else "")
+        )
+
+        upsert_daily_checkins(
+            conn,
+            [
+                {
+                    "date": day_str,
+                    "sleep_feeling": resolved_sleep,
+                    "forearm_feeling": resolved_forearm,
+                    "notes": resolved_notes,
+                    "source": "mac_app",
+                    "updated_at": utc_now_iso(),
+                }
+            ],
+            allow_null_overwrite=True,
+        )
+        saved_row = conn.execute(
+            "SELECT date, sleep_feeling, forearm_feeling, notes, source, updated_at FROM daily_checkins WHERE date = ?",
+            (day_str,),
+        ).fetchone()
+        battery = compute_daily_battery(conn)
+        write_shared_iphone_bundle(conn)
+        return {
+            "saved": True,
+            "checkin": dict(saved_row) if saved_row else None,
+            "daily_battery": battery,
+        }
 
 
 @app.post("/api/health/ingest")

@@ -224,6 +224,7 @@ export const App: React.FC = () => {
                 onGoToCoach={() => setTab('coach')}
                 onGoToProgram={() => setTab('program')}
                 onOpenSync={() => setSyncOpen(true)}
+                onRefresh={() => refreshAll(true)}
               />
             )}
             {tab === 'program' && (

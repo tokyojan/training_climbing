@@ -12,12 +12,14 @@ import {
 import { findMethodMeta } from '../lib/methodCatalog';
 import type { DashboardPayload } from '../types';
 import { BevelTrendsPanel } from './BevelTrendsPanel';
+import { DailyBatteryCard } from './DailyBatteryCard';
 
 interface DashboardViewProps {
   data: DashboardPayload;
   onGoToCoach: () => void;
   onGoToProgram: () => void;
   onOpenSync?: () => void;
+  onRefresh?: () => Promise<void>;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -25,8 +27,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onGoToCoach,
   onGoToProgram,
   onOpenSync,
+  onRefresh,
 }) => {
-  const { kpis, alerts, watch_reminder, health, recovery_insights, weekly, today_suggestion, recent_climbing, recent_finger } = data;
+  const { kpis, alerts, watch_reminder, health, recovery_insights, daily_battery, weekly, today_suggestion, recent_climbing, recent_finger } = data;
   const latestHealth = health.latest;
   const baselines = health.baselines;
 
@@ -94,6 +97,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
             ) : null}
             <span>
+              {daily_battery?.today ? (
+                <>
+                  Battery{' '}
+                  <span className="font-mono font-semibold text-white">
+                    {daily_battery.today.score}%
+                  </span>{' '}
+                  ·{' '}
+                </>
+              ) : null}
               Deep{' '}
               <span className="text-indigo-300">
                 {latestHealth?.sleep_deep_min !== null && latestHealth?.sleep_deep_min !== undefined
@@ -151,6 +163,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Daily Climbing Battery (3-System Weakest-Link + 1-Tap Check-In) */}
+      {daily_battery && (
+        <DailyBatteryCard
+          battery={daily_battery}
+          onCheckinSaved={async () => {
+            if (onRefresh) await onRefresh();
+          }}
+          onOpenSync={onOpenSync}
+        />
+      )}
 
       {watch_reminder?.needs_update && (
         <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4 text-xs">

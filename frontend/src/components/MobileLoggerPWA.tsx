@@ -1,5 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BatteryCharging,
+  BatteryFull,
+  BatteryLow,
+  BatteryMedium,
   BookOpen,
   CalendarCheck2,
   Check,
@@ -47,6 +51,7 @@ import {
   resizeSetLogs,
   type AdherenceStatus,
 } from '../lib/loggerWorkflows';
+import { computeClientDailyBattery } from '../lib/batteryEngine';
 import {
   addOfflineEntry,
   buildExportPayloadJson,
@@ -60,21 +65,37 @@ import {
   initPersistentStorage,
   loadDeletedOfflineEntries,
   loadLastVenues,
+  loadOfflineBatterySnapshot,
+  loadOfflineCheckins,
   loadOfflineEntries,
   loadOfflineHealth,
   markAllSynced,
+  mergeImportedCheckins,
   parseIncomingHealthPayload,
   parseJsonLenient,
   PUMP_SCALE_REF,
   saveLastVenue,
+  saveOfflineBatterySnapshot,
+  saveOfflineCheckin,
   saveOfflineHealthDays,
   updateOfflineEntry,
   type OfflineClimbingEntry,
+  type OfflineDailyCheckin,
   type OfflineDeletedEntry,
   type OfflineEntry,
   type OfflineFingerEntry,
 } from '../lib/offlineStore';
-import type { ClimbingSetLog, DailyHealthRow, ProgramSession, ProgramWeek, SessionPillar } from '../types';
+import type {
+  ClimbingSetLog,
+  DailyBatteryPayload,
+  DailyCheckinRow,
+  DailyHealthRow,
+  ForearmFeeling,
+  ProgramSession,
+  ProgramWeek,
+  SessionPillar,
+  SleepFeeling,
+} from '../types';
 
 interface MobileLoggerPWAProps {
   isStandalonePwa: boolean;
@@ -125,6 +146,13 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     consumeUrlHealthHash();
     return loadOfflineHealth();
   });
+  const [checkinsByDate, setCheckinsByDate] = useState<Record<string, OfflineDailyCheckin>>(() =>
+    loadOfflineCheckins()
+  );
+  const [syncedBattery, setSyncedBattery] = useState<DailyBatteryPayload | null>(() =>
+    loadOfflineBatterySnapshot()
+  );
+  const [showBatteryDetails, setShowBatteryDetails] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -198,6 +226,7 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     void initPersistentStorage().then((restored) => {
       if (restored && restored.length > 0) setEntries(restored);
       setDeletedEntries(loadDeletedOfflineEntries());
+      setCheckinsByDate(loadOfflineCheckins());
     });
     void initPersistentHealth().then(({ health }) => {
       if (health) setHealthByDate((prev) => ({ ...health, ...prev }));
@@ -227,6 +256,25 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         .then((res) => {
           const updated = saveOfflineHealthDays(res.series.slice(-90));
           setHealthByDate(updated);
+        })
+        .catch(() => {});
+
+      api
+        .getCheckins()
+        .then((res) => {
+          if (res.checkins && res.checkins.length > 0) {
+            setCheckinsByDate(mergeImportedCheckins(res.checkins));
+          }
+        })
+        .catch(() => {});
+
+      api
+        .getDashboard()
+        .then((d) => {
+          if (d.daily_battery) {
+            saveOfflineBatterySnapshot(d.daily_battery);
+            setSyncedBattery(d.daily_battery);
+          }
         })
         .catch(() => {});
     }
@@ -598,18 +646,19 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleShareToMac = async () => {
-    if (!hasExportableChanges(entries, deletedEntries)) {
-      showToast('No logged sessions or deletions yet to export.');
+    if (!hasExportableChanges(entries, deletedEntries, checkinsByDate)) {
+      showToast('No logged sessions, check-ins, or deletions yet to export.');
       return;
     }
     try {
-      const mode = await exportAndShareEntries(entries, undefined, deletedEntries);
+      const mode = await exportAndShareEntries(entries, undefined, deletedEntries, checkinsByDate);
       if (mode === 'cancelled') {
         showToast('Share cancelled — logs remain safely stored on phone.');
         return;
       }
       setEntries(markAllSynced());
       setDeletedEntries(loadDeletedOfflineEntries());
+      setCheckinsByDate(loadOfflineCheckins());
       showToast(
         mode === 'shared'
           ? 'Saved/Shared! Put the JSON in iCloud Drive → training_tracker/inbox'
@@ -621,14 +670,17 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const handleCopyLogsJson = async () => {
-    if (!hasExportableChanges(entries, deletedEntries)) {
-      showToast('No logged sessions or deletions yet to copy.');
+    if (!hasExportableChanges(entries, deletedEntries, checkinsByDate)) {
+      showToast('No logged sessions, check-ins, or deletions yet to copy.');
       return;
     }
     try {
-      await navigator.clipboard.writeText(buildExportPayloadJson(entries, undefined, deletedEntries));
+      await navigator.clipboard.writeText(
+        buildExportPayloadJson(entries, undefined, deletedEntries, checkinsByDate)
+      );
       setEntries(markAllSynced());
       setDeletedEntries(loadDeletedOfflineEntries());
+      setCheckinsByDate(loadOfflineCheckins());
       showToast('Copied workout logs JSON! On Mac: Sync / Inbox → Paste Phone JSON.');
     } catch {
       showToast('Clipboard permission denied — use Sync button instead.');
@@ -653,6 +705,19 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       const updatedMap = saveOfflineHealthDays(healthDays);
       setHealthByDate(updatedMap);
       msgs.push(`${healthDays.length} Watch health day(s)`);
+    }
+
+    if (Array.isArray(obj.daily_checkins) && obj.daily_checkins.length > 0) {
+      const merged = mergeImportedCheckins(obj.daily_checkins as DailyCheckinRow[]);
+      setCheckinsByDate(merged);
+      msgs.push(`${obj.daily_checkins.length} check-in(s)`);
+    }
+
+    if (obj.daily_battery && typeof obj.daily_battery === 'object' && (obj.daily_battery as DailyBatteryPayload).today) {
+      const bat = obj.daily_battery as DailyBatteryPayload;
+      saveOfflineBatterySnapshot(bat);
+      setSyncedBattery(bat);
+      msgs.push(`Battery ${bat.today.score}%`);
     }
 
     return msgs.length > 0 ? `Synced ${msgs.join(' + ')} onto this phone!` : null;
@@ -693,8 +758,78 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     }
   };
 
-  const unsyncedCount = countUnsyncedChanges(entries, deletedEntries);
+  const unsyncedCount = countUnsyncedChanges(entries, deletedEntries, checkinsByDate);
   const pumpInfo = PUMP_SCALE_REF.find((p) => p.level === cPump);
+  const todayDateStr = todayIso();
+  const clientBattery = useMemo(
+    () =>
+      computeClientDailyBattery({
+        healthByDate,
+        entries,
+        programWeeks,
+        checkinsByDate,
+        syncedSnapshot: syncedBattery,
+        targetDate: todayDateStr,
+      }),
+    [healthByDate, entries, programWeeks, checkinsByDate, syncedBattery, todayDateStr]
+  );
+  const batToday = clientBattery.today;
+  const BatIcon =
+    batToday.score >= 80
+      ? BatteryFull
+      : batToday.score >= 60
+      ? BatteryCharging
+      : batToday.score >= 40
+      ? BatteryMedium
+      : BatteryLow;
+
+  const handleMorningSleepTap = async (val: SleepFeeling) => {
+    const prevVal = checkinsByDate[todayDateStr]?.sleep_feeling ?? null;
+    const nextVal = prevVal === val ? null : val;
+    const updated = saveOfflineCheckin(todayDateStr, { sleep_feeling: val }, { toggle: true });
+    setCheckinsByDate(updated);
+    if (!isStandalonePwa) {
+      try {
+        const res = await api.saveCheckin({
+          date: todayDateStr,
+          sleep_feeling: nextVal ?? '',
+        });
+        saveOfflineCheckin(todayDateStr, { sleep_feeling: nextVal }, { synced: true });
+        setCheckinsByDate(loadOfflineCheckins());
+        if (res.daily_battery) {
+          saveOfflineBatterySnapshot(res.daily_battery);
+          setSyncedBattery(res.daily_battery);
+        }
+        if (onDirectSaved) await onDirectSaved();
+      } catch {
+        // stay saved offline
+      }
+    }
+  };
+
+  const handleMorningForearmTap = async (val: ForearmFeeling) => {
+    const prevVal = checkinsByDate[todayDateStr]?.forearm_feeling ?? null;
+    const nextVal = prevVal === val ? null : val;
+    const updated = saveOfflineCheckin(todayDateStr, { forearm_feeling: val }, { toggle: true });
+    setCheckinsByDate(updated);
+    if (!isStandalonePwa) {
+      try {
+        const res = await api.saveCheckin({
+          date: todayDateStr,
+          forearm_feeling: nextVal ?? '',
+        });
+        saveOfflineCheckin(todayDateStr, { forearm_feeling: nextVal }, { synced: true });
+        setCheckinsByDate(loadOfflineCheckins());
+        if (res.daily_battery) {
+          saveOfflineBatterySnapshot(res.daily_battery);
+          setSyncedBattery(res.daily_battery);
+        }
+        if (onDirectSaved) await onDirectSaved();
+      } catch {
+        // stay saved offline
+      }
+    }
+  };
 
   const fmtTimer = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -840,6 +975,118 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
             <div>
               <strong className="text-white">3. Apple Watch (whenever you remember):</strong> Open <strong>Apple Health → Profile → Export All Health Data</strong> → save <code className="text-sky-300">export.zip</code> to <code className="text-emerald-300">training_tracker/inbox</code> so Mac retroactively enriches all logs.
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Daily Battery & Optional 1-Tap Morning Check-In Strip */}
+      <div
+        className={`mb-3 rounded-2xl border p-3 text-xs space-y-2 ${
+          batToday.zone === 'peak'
+            ? 'border-emerald-500/35 bg-emerald-950/20'
+            : batToday.zone === 'ready'
+            ? 'border-sky-500/35 bg-sky-950/20'
+            : batToday.zone === 'moderate'
+            ? 'border-amber-500/35 bg-amber-950/20'
+            : 'border-rose-500/35 bg-rose-950/20'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BatIcon
+              className={`h-5 w-5 shrink-0 ${
+                batToday.zone === 'peak'
+                  ? 'text-emerald-300'
+                  : batToday.zone === 'ready'
+                  ? 'text-sky-300'
+                  : batToday.zone === 'moderate'
+                  ? 'text-amber-300'
+                  : 'text-rose-300'
+              }`}
+            />
+            <div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono text-sm font-extrabold text-white">{batToday.score}%</span>
+                <span className="text-[11px] font-semibold text-slate-200">{batToday.zone_label}</span>
+              </div>
+              <div className="font-mono text-[10px] text-slate-400">
+                Sys {batToday.systemic}% · Arm {batToday.forearm}% · Fin {batToday.finger}%
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowBatteryDetails((v) => !v)}
+            className="flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-2 py-1 text-[10px] font-semibold text-slate-200"
+          >
+            Details
+            {showBatteryDetails ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+          </button>
+        </div>
+
+        {/* Always-accessible 1-Tap Sleep Check-In */}
+        <div className="flex items-center justify-between gap-2 border-t border-slate-800/70 pt-2">
+          <span className="text-[11px] text-slate-300">Sleep Check-In</span>
+          <div className="grid grid-cols-3 gap-1">
+            {(
+              [
+                { id: 'nok', label: 'NOK', active: 'border-rose-400 bg-rose-500/25 text-rose-100' },
+                { id: 'ok', label: 'OK', active: 'border-sky-400 bg-sky-500/25 text-sky-100' },
+                { id: 'great', label: 'Great', active: 'border-emerald-400 bg-emerald-500/25 text-emerald-100' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => void handleMorningSleepTap(opt.id)}
+                className={`min-h-[30px] rounded-lg border px-2.5 text-[11px] font-semibold transition ${
+                  batToday.checkin_today.sleep_feeling === opt.id
+                    ? opt.active
+                    : 'border-slate-700 bg-slate-900 text-slate-400'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {showBatteryDetails && (
+          <div className="space-y-2 border-t border-slate-800/70 pt-2 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-300">Forearms / Fingers</span>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    { id: 'sore', label: 'Sore', active: 'border-amber-400 bg-amber-500/25 text-amber-100' },
+                    { id: 'normal', label: 'Normal', active: 'border-slate-400 bg-slate-600/35 text-white' },
+                    { id: 'fresh', label: 'Fresh', active: 'border-emerald-400 bg-emerald-500/25 text-emerald-100' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => void handleMorningForearmTap(opt.id)}
+                    className={`min-h-[30px] rounded-lg border px-2.5 text-[11px] font-semibold transition ${
+                      batToday.checkin_today.forearm_feeling === opt.id
+                        ? opt.active
+                        : 'border-slate-700 bg-slate-900 text-slate-400'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2 text-slate-200">
+              <span className="font-semibold text-white">Plan Match:</span> {batToday.plan_match.advice}
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-2 text-slate-300">
+              <span className="font-semibold text-sky-300">{batToday.verification_label}:</span>{' '}
+              {batToday.verification_detail}
             </div>
           </div>
         )}

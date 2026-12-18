@@ -34,7 +34,7 @@ interface BevelTrendsPanelProps {
   recoveryInsights?: RecoveryInsights;
 }
 
-type MetricKey = 'stages' | 'deep' | 'hrv' | 'rhr';
+type MetricKey = 'battery' | 'stages' | 'deep' | 'hrv' | 'rhr';
 type TimeframeKey = '30D' | '3M' | '6M' | '1Y' | 'Max';
 
 function addDays(iso: string, delta: number): string {
@@ -61,7 +61,11 @@ interface ChartBucket {
   sleepScore: number | null;
   hrvMs: number | null;
   rhrBpm: number | null;
-  tone: 'good' | 'caution' | 'alert';
+  batSys: number | null;
+  batForearm: number | null;
+  batFinger: number | null;
+  verLabel: string | null;
+  tone: 'peak' | 'good' | 'caution' | 'alert';
 }
 
 interface TooltipPayloadEntry {
@@ -100,6 +104,35 @@ const RecoveryChartTooltip: React.FC<CustomTooltipProps> = ({
       </div>
 
       <div className="mt-2 space-y-1">
+        {metric === 'battery' && (
+          <>
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-300">Daily Battery:</span>
+              <span className="font-mono font-semibold text-white">{b.value}%</span>
+            </div>
+            {b.trend !== null && (
+              <div className="flex justify-between gap-4">
+                <span className="text-slate-400">Rolling Avg:</span>
+                <span className="font-mono">{b.trend}%</span>
+              </div>
+            )}
+            <div className="grid grid-cols-3 gap-1.5 pt-1 font-mono text-[10px]">
+              <span className="rounded bg-slate-900 px-1.5 py-0.5 text-center text-sky-300">
+                Sys {b.batSys ?? '—'}%
+              </span>
+              <span className="rounded bg-slate-900 px-1.5 py-0.5 text-center text-amber-300">
+                Arm {b.batForearm ?? '—'}%
+              </span>
+              <span className="rounded bg-slate-900 px-1.5 py-0.5 text-center text-violet-300">
+                Fin {b.batFinger ?? '—'}%
+              </span>
+            </div>
+            {b.verLabel && (
+              <div className="pt-1 text-[10px] text-emerald-300">{b.verLabel}</div>
+            )}
+          </>
+        )}
+
         {metric === 'stages' && (
           <>
             <div className="flex justify-between gap-4">
@@ -222,7 +255,7 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
   latestDate,
   recoveryInsights,
 }) => {
-  const [metric, setMetric] = useState<MetricKey>('stages');
+  const [metric, setMetric] = useState<MetricKey>('battery');
   const [timeframe, setTimeframe] = useState<TimeframeKey>('30D');
   const [showAllNights, setShowAllNights] = useState(false);
 
@@ -243,7 +276,9 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
     return series
       .map((r) => {
         const val =
-          metric === 'stages'
+          metric === 'battery'
+            ? r.battery_score ?? null
+            : metric === 'stages'
             ? r.sleep_total_min !== null
               ? r.sleep_total_min / 60.0
               : null
@@ -270,6 +305,9 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
   }, [metricRows, timeframe, anchorDate]);
 
   const baselineStats = useMemo(() => {
+    if (metric === 'battery') {
+      return { avg: 72, low: 60, high: 85, unit: '%' };
+    }
     if (metric === 'stages') {
       const avgH = Number((((baselines.sleep_60d_avg_min ?? baselines.sleep_28d_avg_min ?? 420) as number) / 60).toFixed(2));
       return { avg: avgH, low: 6.5, high: 8.5, unit: 'h' };
@@ -316,6 +354,10 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
       const sleepScore = avgNullable(chunk.map((c) => c.row.sleep_score));
       const hrvMs = avgNullable(chunk.map((c) => c.row.hrv_effective_ms));
       const rhrBpm = avgNullable(chunk.map((c) => c.row.rhr_bpm));
+      const batSys = avgNullable(chunk.map((c) => c.row.battery_systemic));
+      const batForearm = avgNullable(chunk.map((c) => c.row.battery_forearm));
+      const batFinger = avgNullable(chunk.map((c) => c.row.battery_finger));
+      const verLabel = isSingleDay ? (chunk[0].row.verification_label ?? null) : null;
 
       // Fallback Core bar height when a Watch export only logged total minutes without stage breakdown
       let dH = deepMin !== null ? Number((deepMin / 60).toFixed(2)) : 0;
@@ -344,6 +386,10 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
         sleepScore,
         hrvMs,
         rhrBpm,
+        batSys,
+        batForearm,
+        batFinger,
+        verLabel,
       };
     };
 
@@ -384,8 +430,13 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
       const prev1 = idx > 0 ? rawBuckets[idx - 1].value : null;
       const prev2 = idx > 1 ? rawBuckets[idx - 2].value : null;
 
-      let tone: 'good' | 'caution' | 'alert' = 'good';
-      if (metric === 'deep') {
+      let tone: 'peak' | 'good' | 'caution' | 'alert' = 'good';
+      if (metric === 'battery') {
+        if (b.value >= 80) tone = 'peak';
+        else if (b.value >= 60) tone = 'good';
+        else if (b.value >= 40) tone = 'caution';
+        else tone = 'alert';
+      } else if (metric === 'deep') {
         if (b.value < baselineStats.low || (prev1 !== null && b.value <= prev1 * 0.58 && b.value < baselineStats.avg)) {
           tone = 'alert';
         } else if (b.value < baselineStats.avg * 0.85) {
@@ -415,6 +466,7 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
 
   const yDomain = useMemo((): [number | 'auto', number | 'auto'] => {
     if (chartData.length === 0) return ['auto', 'auto'];
+    if (metric === 'battery') return [0, 100];
     if (metric === 'stages') return [0, 'auto'];
     if (metric === 'deep') {
       const maxV = Math.max(...chartData.map((d) => d.value), baselineStats.high + 10);
@@ -475,7 +527,8 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
     return <Flame className={`h-4 w-4 ${color}`} />;
   };
 
-  const barColor = (tone: 'good' | 'caution' | 'alert') => {
+  const barColor = (tone: 'peak' | 'good' | 'caution' | 'alert') => {
+    if (tone === 'peak') return '#34d399';
     if (tone === 'alert') return '#f43f5e';
     if (tone === 'caution') return '#f59e0b';
     return '#38bdf8';
@@ -626,6 +679,7 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5 text-xs">
             {[
+              { id: 'battery', label: 'Daily Battery (%)' },
               { id: 'stages', label: 'Sleep Stages (Deep / REM / Core)' },
               { id: 'deep', label: 'Deep Sleep (min)' },
               { id: 'hrv', label: 'Overnight HRV (ms)' },
@@ -667,7 +721,11 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
           <span>
             Showing {bucketDesc} up to {anchorDate}
-            {metric !== 'stages' ? ' · Shaded band = 60-day normal range' : ''}
+            {metric === 'battery'
+              ? ' · Shaded band = Ready zone (60–85%)'
+              : metric !== 'stages'
+              ? ' · Shaded band = 60-day normal range'
+              : ''}
           </span>
           <div className="flex flex-wrap items-center gap-3">
             <span>
@@ -842,6 +900,7 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
                   <th className="px-3 py-2">Sleep Stages (Deep · REM · Core)</th>
                   <th className="px-3 py-2">HRV</th>
                   <th className="px-3 py-2">RHR</th>
+                  <th className="px-3 py-2">Battery / Watch vs. Feel</th>
                   <th className="px-3 py-2">Logged Training</th>
                 </tr>
               </thead>
@@ -947,6 +1006,48 @@ export const BevelTrendsPanel: React.FC<BevelTrendsPanelProps> = ({
                         ) : (
                           '—'
                         )}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {n.battery_score !== undefined && (
+                            <span
+                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                n.battery_score >= 80
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : n.battery_score >= 60
+                                  ? 'bg-sky-500/20 text-sky-300'
+                                  : n.battery_score >= 40
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-rose-500/20 text-rose-300'
+                              }`}
+                            >
+                              {n.battery_score}%
+                            </span>
+                          )}
+                          {n.verification_status === 'aligned_ready' && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                              Match ✓
+                            </span>
+                          )}
+                          {n.verification_status === 'masked_fatigue' && (
+                            <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                              Watch High / Tired
+                            </span>
+                          )}
+                          {n.verification_status === 'watch_dip_feel_good' && (
+                            <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                              Dip / Feel OK
+                            </span>
+                          )}
+                          {n.verification_status === 'aligned_strained' && (
+                            <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300">
+                              Strain Match
+                            </span>
+                          )}
+                          {!n.checkin_sleep && !n.checkin_forearm && (
+                            <span className="text-[10px] text-slate-500">No check-in</span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-2">
                         {w ? (

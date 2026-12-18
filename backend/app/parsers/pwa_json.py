@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from app.db import utc_now_iso
+from app.db import normalize_forearm_feeling, normalize_sleep_feeling, utc_now_iso
 from app.knowledge_base import DRILL_BY_ID
 
 
@@ -208,7 +208,12 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
     entries: list[dict[str, Any]]
     if isinstance(payload, list):
         entries = payload
-    elif isinstance(payload, dict) and ("entries" in payload or "deleted_ids" in payload or "deleted_entries" in payload):
+    elif isinstance(payload, dict) and (
+        "entries" in payload
+        or "deleted_ids" in payload
+        or "deleted_entries" in payload
+        or "daily_checkins" in payload
+    ):
         raw_entries = payload.get("entries")
         entries = raw_entries if isinstance(raw_entries, list) else []
     elif isinstance(payload, dict) and "type" in payload:
@@ -521,6 +526,43 @@ def mark_matching_program_sessions(conn: sqlite3.Connection, entries: list[dict[
                 "UPDATE program_sessions SET status = 'completed' WHERE date = ? AND status = 'planned'",
                 (sess_date,),
             )
+
+
+def parse_daily_checkins_payload(payload: Any) -> list[dict[str, Any]]:
+    """Extract normalized daily morning check-in rows from PWA JSON exports or standalone payloads."""
+    raw_items: list[Any] = []
+    if isinstance(payload, list):
+        raw_items = [x for x in payload if isinstance(x, dict) and ("sleep_feeling" in x or "forearm_feeling" in x)]
+    elif isinstance(payload, dict):
+        if isinstance(payload.get("daily_checkins"), list):
+            raw_items = payload["daily_checkins"]
+        elif payload.get("schema") == "climblog-checkin-v1" and payload.get("date"):
+            raw_items = [payload]
+
+    out: list[dict[str, Any]] = []
+    now_iso = utc_now_iso()
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_date = str(item.get("date") or "").strip()[:10]
+        if not raw_date:
+            continue
+        sleep_f = normalize_sleep_feeling(item.get("sleep_feeling"))
+        forearm_f = normalize_forearm_feeling(item.get("forearm_feeling"))
+        notes = str(item.get("notes") or "").strip()
+        if sleep_f is None and forearm_f is None and not notes:
+            continue
+        out.append(
+            {
+                "date": raw_date,
+                "sleep_feeling": sleep_f,
+                "forearm_feeling": forearm_f,
+                "notes": notes,
+                "source": str(item.get("source") or "iphone_pwa").strip() or "iphone_pwa",
+                "updated_at": str(item.get("updated_at") or "").strip() or now_iso,
+            }
+        )
+    return out
 
 
 def parse_pwa_json_file(path: Path | str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:

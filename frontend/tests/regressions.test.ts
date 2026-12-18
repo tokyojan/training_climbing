@@ -9,6 +9,7 @@ import {
   fingerEntryToFormState,
 } from '../src/lib/loggerWorkflows';
 import { getMethodSetConfig } from '../src/lib/methodCatalog';
+import { computeClientDailyBattery } from '../src/lib/batteryEngine';
 import {
   addOfflineEntry,
   buildExportPayloadJson,
@@ -16,12 +17,15 @@ import {
   deleteOfflineEntry,
   hasExportableChanges,
   loadDeletedOfflineEntries,
+  loadOfflineCheckins,
   loadOfflineEntries,
   markAllSynced,
+  saveOfflineCheckin,
   updateOfflineEntry,
   type OfflineClimbingEntry,
   type OfflineFingerEntry,
 } from '../src/lib/offlineStore';
+import type { DailyHealthRow } from '../src/types';
 
 function installMemoryLocalStorage() {
   const store = new Map<string, string>();
@@ -292,5 +296,127 @@ describe('Training Tracker regression tests', () => {
       adherence_status: 'modified',
     });
     assert.equal(loadedModified.adherence, 'modified');
+  });
+
+  it('computes weakest-link Daily Climbing Battery and catches high Watch score + fatigue mismatch', () => {
+    const healthByDate: Record<string, DailyHealthRow> = {
+      '2026-12-18': {
+        date: '2026-12-18',
+        sleep_total_min: 465,
+        sleep_deep_min: 80,
+        sleep_rem_min: 105,
+        sleep_core_min: 280,
+        sleep_awake_min: 8,
+        sleep_score: 92,
+        sleep_source: 'Apple Watch',
+        bedtime_local: '23:00',
+        wake_local: '06:55',
+        hrv_ms: 52,
+        hrv_overnight_ms: 54,
+        hrv_effective_ms: 54,
+        hrv_60d_avg: 48,
+        hrv_60d_low: 38,
+        hrv_60d_high: 58,
+        rhr_bpm: 64,
+        rhr_60d_avg: 65,
+        rhr_60d_low: 62,
+        rhr_60d_high: 68,
+        resp_rate: 15,
+        body_mass_kg: 72,
+        body_fat_pct: null,
+        lean_mass_kg: null,
+        readiness_score: 88,
+      },
+    };
+    const heavyPe: OfflineClimbingEntry = {
+      id: 'c-pe-blowout',
+      type: 'climbing',
+      date: '2026-12-17',
+      week_code: 'wk2651',
+      session_type: 'Power Endurance',
+      drill_type: 'double_laps',
+      rope_mode: 'Lead',
+      wall_angle: 'Overhang (10–30°)',
+      session_ending: 'Fell / Exhausted',
+      location_style: 'Indoor Gym',
+      duration_min: 95,
+      sets_count: 4,
+      rest_min: 10,
+      rpe: 10,
+      peak_pump: 10,
+      feeling_strong: 2,
+      sleep_ok: true,
+      is_deload: false,
+      warmup_ok: true,
+      technique_cue: '',
+      adherence_status: 'planned',
+      deviation_reason: '',
+      arc_minutes: null,
+      green_circuit_max_hold: null,
+      grades_summary: '6b+',
+      notes: 'Pumped off wall',
+      created_at: '2026-12-17T20:00:00.000Z',
+    };
+
+    const batAfterBlowout = computeClientDailyBattery({
+      healthByDate,
+      entries: [heavyPe],
+      programWeeks: [],
+      checkinsByDate: {},
+      targetDate: '2026-12-18',
+    });
+    assert.ok(batAfterBlowout.today.forearm < 65, `Expected depleted forearm tank, got ${batAfterBlowout.today.forearm}`);
+    assert.ok(batAfterBlowout.today.score < 76, `Expected bottleneck to pull score below Watch 92, got ${batAfterBlowout.today.score}`);
+
+    // 4-Quadrant Watch Verification: Watch High + Sleep NOK -> masked_fatigue
+    const ckNok = saveOfflineCheckin('2026-12-18', { sleep_feeling: 'nok' });
+    const batMasked = computeClientDailyBattery({
+      healthByDate,
+      entries: [heavyPe],
+      programWeeks: [],
+      checkinsByDate: ckNok,
+      targetDate: '2026-12-18',
+    });
+    assert.equal(batMasked.today.verification_status, 'masked_fatigue');
+    assert.ok(batMasked.today.score < batAfterBlowout.today.score);
+
+    // 4-Quadrant Watch Verification: Watch High + Sleep OK -> aligned_ready
+    const ckOk = saveOfflineCheckin('2026-12-18', { sleep_feeling: 'ok' });
+    const batAligned = computeClientDailyBattery({
+      healthByDate,
+      entries: [],
+      programWeeks: [],
+      checkinsByDate: ckOk,
+      targetDate: '2026-12-18',
+    });
+    assert.equal(batAligned.today.verification_status, 'aligned_ready');
+
+    // 3 consecutive rest days monotonically recharge forearm and finger tanks
+    const batDay3 = computeClientDailyBattery({
+      healthByDate,
+      entries: [heavyPe],
+      programWeeks: [],
+      checkinsByDate: {},
+      targetDate: '2026-12-20',
+    });
+    assert.ok(batDay3.today.forearm > batAfterBlowout.today.forearm);
+    assert.ok(batDay3.today.finger > batAfterBlowout.today.finger);
+  });
+
+  it('tracks offline 1-tap morning check-ins in sync counts, exports, and toggle clear', () => {
+    saveOfflineCheckin('2026-12-18', { sleep_feeling: 'great' });
+    assert.equal(countUnsyncedChanges([], [], loadOfflineCheckins()), 1);
+    assert.equal(hasExportableChanges([], [], loadOfflineCheckins()), true);
+
+    const exported = JSON.parse(buildExportPayloadJson([], undefined, [], loadOfflineCheckins()));
+    assert.equal(exported.daily_checkins.length, 1);
+    assert.equal(exported.daily_checkins[0].sleep_feeling, 'great');
+
+    markAllSynced();
+    assert.equal(countUnsyncedChanges([], [], loadOfflineCheckins()), 0);
+
+    // Tapping identical value toggles it off and removes the empty row
+    saveOfflineCheckin('2026-12-18', { sleep_feeling: 'great' }, { toggle: true });
+    assert.equal(Object.keys(loadOfflineCheckins()).length, 0);
   });
 });

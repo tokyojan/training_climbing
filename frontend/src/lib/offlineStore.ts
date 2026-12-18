@@ -1,4 +1,12 @@
-import type { ClimbingSetLog, DailyHealthRow, SessionPillar } from '../types';
+import type {
+  ClimbingSetLog,
+  DailyBatteryPayload,
+  DailyCheckinRow,
+  DailyHealthRow,
+  ForearmFeeling,
+  SessionPillar,
+  SleepFeeling,
+} from '../types';
 
 export interface OfflineFingerEntry {
   id: string;
@@ -76,7 +84,18 @@ export type OfflineEntry = OfflineFingerEntry | OfflineClimbingEntry;
 
 const STORAGE_KEY = 'climblog_offline_entries_v3';
 const DELETED_ENTRIES_KEY = 'climblog_deleted_entries_v1';
+const OFFLINE_CHECKINS_KEY = 'climblog_daily_checkins_v1';
+const OFFLINE_BATTERY_KEY = 'climblog_battery_snapshot_v1';
 const OFFLINE_HEALTH_KEY = 'climblog_offline_health_v1';
+
+export interface OfflineDailyCheckin {
+  date: string;
+  sleep_feeling: SleepFeeling | null;
+  forearm_feeling: ForearmFeeling | null;
+  notes?: string;
+  updated_at: string;
+  synced?: boolean;
+}
 const OFFLINE_MANUAL_HEALTH_KEY = 'climblog_manual_health_v1';
 const LAST_VENUE_KEY = 'climblog_last_venues_v1';
 
@@ -163,6 +182,16 @@ export async function initPersistentStorage(): Promise<OfflineEntry[] | null> {
   } else {
     void idbSet(DELETED_ENTRIES_KEY, curDeleted);
   }
+
+  const curCheckins = loadOfflineCheckins();
+  if (Object.keys(curCheckins).length === 0) {
+    const backedCheckins = await idbGet<Record<string, OfflineDailyCheckin>>(OFFLINE_CHECKINS_KEY);
+    if (backedCheckins && typeof backedCheckins === 'object' && Object.keys(backedCheckins).length > 0) {
+      localStorage.setItem(OFFLINE_CHECKINS_KEY, JSON.stringify(backedCheckins));
+    }
+  } else {
+    void idbSet(OFFLINE_CHECKINS_KEY, curCheckins);
+  }
   return restoredEntries;
 }
 
@@ -218,21 +247,134 @@ function clearDeletedOfflineId(id: string): void {
   saveDeletedOfflineEntries(existing.filter((d) => d.id !== id));
 }
 
+export function loadOfflineCheckins(): Record<string, OfflineDailyCheckin> {
+  try {
+    const raw = localStorage.getItem(OFFLINE_CHECKINS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, OfflineDailyCheckin>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveOfflineCheckinsMap(map: Record<string, OfflineDailyCheckin>): void {
+  const sortedKeys = Object.keys(map).sort().slice(-120);
+  const trimmed: Record<string, OfflineDailyCheckin> = {};
+  for (const k of sortedKeys) trimmed[k] = map[k];
+  localStorage.setItem(OFFLINE_CHECKINS_KEY, JSON.stringify(trimmed));
+  void idbSet(OFFLINE_CHECKINS_KEY, trimmed);
+}
+
+/**
+ * Save or toggle a 1-tap morning check-in value. Passing the already-selected value clears that field to null.
+ */
+export function saveOfflineCheckin(
+  dateStr: string,
+  patch: {
+    sleep_feeling?: SleepFeeling | null;
+    forearm_feeling?: ForearmFeeling | null;
+    notes?: string;
+  },
+  options?: { toggle?: boolean; synced?: boolean }
+): Record<string, OfflineDailyCheckin> {
+  const day = dateStr.trim().slice(0, 10);
+  const map = { ...loadOfflineCheckins() };
+  const prev = map[day];
+  const toggle = options?.toggle ?? false;
+
+  let nextSleep: SleepFeeling | null = prev?.sleep_feeling ?? null;
+  if ('sleep_feeling' in patch) {
+    const incoming = patch.sleep_feeling ?? null;
+    nextSleep = toggle && incoming !== null && incoming === prev?.sleep_feeling ? null : incoming;
+  }
+
+  let nextForearm: ForearmFeeling | null = prev?.forearm_feeling ?? null;
+  if ('forearm_feeling' in patch) {
+    const incoming = patch.forearm_feeling ?? null;
+    nextForearm = toggle && incoming !== null && incoming === prev?.forearm_feeling ? null : incoming;
+  }
+
+  const nextNotes = 'notes' in patch ? (patch.notes || '').trim() : (prev?.notes || '');
+
+  if (nextSleep === null && nextForearm === null && !nextNotes) {
+    delete map[day];
+  } else {
+    map[day] = {
+      date: day,
+      sleep_feeling: nextSleep,
+      forearm_feeling: nextForearm,
+      notes: nextNotes || undefined,
+      updated_at: new Date().toISOString(),
+      synced: options?.synced ?? false,
+    };
+  }
+  saveOfflineCheckinsMap(map);
+  return map;
+}
+
+export function mergeImportedCheckins(rows: DailyCheckinRow[]): Record<string, OfflineDailyCheckin> {
+  const map = { ...loadOfflineCheckins() };
+  for (const r of rows) {
+    const day = String(r.date || '').trim().slice(0, 10);
+    if (!day) continue;
+    const prev = map[day];
+    const incomingTs = r.updated_at || '';
+    if (!prev || !prev.updated_at || incomingTs >= prev.updated_at || prev.synced) {
+      map[day] = {
+        date: day,
+        sleep_feeling: r.sleep_feeling ?? null,
+        forearm_feeling: r.forearm_feeling ?? null,
+        notes: r.notes || undefined,
+        updated_at: incomingTs || new Date().toISOString(),
+        synced: true,
+      };
+    }
+  }
+  saveOfflineCheckinsMap(map);
+  return map;
+}
+
+export function loadOfflineBatterySnapshot(): DailyBatteryPayload | null {
+  try {
+    const raw = localStorage.getItem(OFFLINE_BATTERY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && parsed.today ? (parsed as DailyBatteryPayload) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveOfflineBatterySnapshot(payload: DailyBatteryPayload): void {
+  localStorage.setItem(OFFLINE_BATTERY_KEY, JSON.stringify(payload));
+  void idbSet(OFFLINE_BATTERY_KEY, payload);
+}
+
 export function countUnsyncedChanges(
   entries: OfflineEntry[],
-  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries()
+  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries(),
+  checkinsMap: Record<string, OfflineDailyCheckin> = loadOfflineCheckins()
 ): number {
   return (
     entries.filter((e) => !e.synced).length +
-    deletedEntries.filter((d) => !d.synced).length
+    deletedEntries.filter((d) => !d.synced).length +
+    Object.values(checkinsMap).filter((c) => !c.synced).length
   );
 }
 
 export function hasExportableChanges(
   entries: OfflineEntry[],
-  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries()
+  deletedEntries: OfflineDeletedEntry[] = loadDeletedOfflineEntries(),
+  checkinsMap: Record<string, OfflineDailyCheckin> = loadOfflineCheckins()
 ): boolean {
-  return entries.length > 0 || deletedEntries.length > 0;
+  return (
+    entries.length > 0 ||
+    deletedEntries.length > 0 ||
+    Object.keys(checkinsMap).length > 0
+  );
 }
 
 export function addOfflineEntry(entry: OfflineEntry): OfflineEntry[] {
@@ -285,13 +427,23 @@ export function markAllSynced(): OfflineEntry[] {
   if (deleted.length > 0) {
     saveDeletedOfflineEntries(deleted.map((d) => ({ ...d, synced: true })));
   }
+  const checkins = loadOfflineCheckins();
+  const ckKeys = Object.keys(checkins);
+  if (ckKeys.length > 0) {
+    const syncedMap: Record<string, OfflineDailyCheckin> = {};
+    for (const k of ckKeys) {
+      syncedMap[k] = { ...checkins[k], synced: true };
+    }
+    saveOfflineCheckinsMap(syncedMap);
+  }
   return next;
 }
 
 export function buildExportPayloadJson(
   entries: OfflineEntry[],
   manualHealthMap?: Record<string, ManualHealthRecord>,
-  deletedEntries?: OfflineDeletedEntry[]
+  deletedEntries?: OfflineDeletedEntry[],
+  checkinsMap?: Record<string, OfflineDailyCheckin>
 ): string {
   const healthMap = manualHealthMap ?? loadManualHealthDays();
   const dailyHealth = Object.values(healthMap)
@@ -300,6 +452,9 @@ export function buildExportPayloadJson(
   const tombstones = (deletedEntries ?? loadDeletedOfflineEntries()).map(
     ({ synced: _s, ...rest }) => rest
   );
+  const dailyCheckins = Object.values(checkinsMap ?? loadOfflineCheckins())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map(({ synced: _s, ...rest }) => rest);
   return JSON.stringify(
     {
       schema: 'climblog-pwa-v3',
@@ -307,6 +462,7 @@ export function buildExportPayloadJson(
       entries,
       deleted_ids: tombstones.map((t) => t.id),
       deleted_entries: tombstones,
+      daily_checkins: dailyCheckins,
       daily_health: dailyHealth,
     },
     null,
@@ -317,7 +473,8 @@ export function buildExportPayloadJson(
 export async function exportAndShareEntries(
   entries: OfflineEntry[],
   manualHealthMap?: Record<string, ManualHealthRecord>,
-  deletedEntries?: OfflineDeletedEntry[]
+  deletedEntries?: OfflineDeletedEntry[],
+  checkinsMap?: Record<string, OfflineDailyCheckin>
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const now = new Date();
   const offsetMs = now.getTimezoneOffset() * 60000;
@@ -325,7 +482,7 @@ export async function exportAndShareEntries(
   const today = local.toISOString().slice(0, 10);
   const hhmmss = local.toISOString().slice(11, 19).replace(/:/g, '');
   const filename = `gym-log-${today}-${hhmmss}.json`;
-  const payload = buildExportPayloadJson(entries, manualHealthMap, deletedEntries);
+  const payload = buildExportPayloadJson(entries, manualHealthMap, deletedEntries, checkinsMap);
 
   const file = new File([payload], filename, { type: 'application/json' });
 

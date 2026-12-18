@@ -5,6 +5,8 @@ import type {
   CoachConversation,
   CoachMemoryItem,
   CoachStatus,
+  DailyBatteryPayload,
+  DailyCheckinRow,
   DailyHealthRow,
   DashboardPayload,
   FingerSession,
@@ -255,12 +257,32 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  getCheckins: () => requestJson<{ checkins: DailyCheckinRow[] }>('/api/checkins'),
+
+  saveCheckin: (payload: {
+    date: string;
+    sleep_feeling?: string | null;
+    forearm_feeling?: string | null;
+    notes?: string;
+  }) =>
+    requestJson<{
+      saved: boolean;
+      checkin: DailyCheckinRow | null;
+      daily_battery: DailyBatteryPayload;
+    }>('/api/checkins', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   getSyncBundle: () =>
     requestJson<{
       schema: string;
       exported_at: string;
       weeks: ProgramWeek[];
       daily_health: DailyHealthRow[];
+      daily_checkins?: DailyCheckinRow[];
+      daily_battery?: DailyBatteryPayload;
     }>('/api/sync/bundle'),
 
   syncAppleNotes: () =>
