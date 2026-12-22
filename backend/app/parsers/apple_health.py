@@ -7,8 +7,9 @@ import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -63,6 +64,8 @@ def _parse_export_xml_stream(stream: BinaryIO, min_date: str = MIN_DATE_PREFIX) 
     fat_by_date: dict[str, float] = {}
     lean_by_date: dict[str, float] = {}
     tz_by_date: dict[str, str] = {}
+    hr_secs_by_date: dict[str, list[int]] = defaultdict(list)
+    hr_min_date = max(min_date, "2024-01-01")
     workouts: list[dict[str, Any]] = []
 
     for _event, elem in ET.iterparse(stream, events=("end",)):
@@ -70,7 +73,15 @@ def _parse_export_xml_stream(stream: BinaryIO, min_date: str = MIN_DATE_PREFIX) 
         if tag == "Record":
             attrib = elem.attrib
             rtype = attrib.get("type", "")
-            if rtype in WANTED_RECORD_TYPES:
+            if rtype == "HKQuantityTypeIdentifierHeartRate":
+                sd = attrib.get("startDate", "")
+                if sd >= hr_min_date and len(sd) >= 19:
+                    try:
+                        sec = int(sd[11:13]) * 3600 + int(sd[14:16]) * 60 + int(sd[17:19])
+                        hr_secs_by_date[sd[:10]].append(sec)
+                    except ValueError:
+                        pass
+            elif rtype in WANTED_RECORD_TYPES:
                 sd = attrib.get("startDate", "")
                 if sd >= min_date:
                     ed = attrib.get("endDate", sd)
@@ -164,6 +175,67 @@ def _parse_export_xml_stream(stream: BinaryIO, min_date: str = MIN_DATE_PREFIX) 
                     }
                 )
             elem.clear()
+
+    # Compute Watch HR start-delay & coverage quality for each workout using fast bisect lookup
+    for secs in hr_secs_by_date.values():
+        secs.sort()
+
+    for w in workouts:
+        st_str = str(w.get("start_time") or "")
+        dur_min = float(w.get("duration_min") or 0.0)
+        dur_sec = max(0.0, dur_min * 60.0)
+        hr_avg = w.get("hr_avg")
+
+        offsets: list[int] = []
+        if len(st_str) >= 19 and dur_sec > 0:
+            day_str = st_str[:10]
+            try:
+                st_sec = int(st_str[11:13]) * 3600 + int(st_str[14:16]) * 60 + int(st_str[17:19])
+                end_sec = int(math.ceil(st_sec + dur_sec))
+                day_secs = hr_secs_by_date.get(day_str)
+                if day_secs:
+                    lo = bisect_left(day_secs, st_sec)
+                    hi = bisect_right(day_secs, min(end_sec, 86399))
+                    for s in day_secs[lo:hi]:
+                        offsets.append(s - st_sec)
+                if end_sec >= 86400:
+                    next_day_str = (date.fromisoformat(day_str) + timedelta(days=1)).isoformat()
+                    next_secs = hr_secs_by_date.get(next_day_str)
+                    if next_secs:
+                        hi_next = bisect_right(next_secs, end_sec - 86400)
+                        for s in next_secs[:hi_next]:
+                            offsets.append(s + 86400 - st_sec)
+            except ValueError:
+                offsets = []
+
+        sample_cnt = len(offsets)
+        if hr_avg is None or sample_cnt == 0:
+            w["hr_sample_count"] = sample_cnt
+            w["hr_start_delay_min"] = round(dur_min, 2) if dur_min > 0 else 0.0
+            w["hr_coverage_pct"] = 0.0
+            w["hr_max_gap_min"] = round(dur_min, 2) if dur_min > 0 else 0.0
+            w["hr_quality"] = "missing"
+        else:
+            start_delay_s = max(0.0, float(offsets[0]))
+            end_gap_s = max(0.0, dur_sec - float(offsets[-1]))
+            internal_gaps = [float(offsets[i] - offsets[i - 1]) for i in range(1, sample_cnt)]
+            covered_s = sum(g for g in internal_gaps if g <= 60.0)
+            cov_pct = round(min(100.0, 100.0 * covered_s / max(1.0, dur_sec)), 1)
+            delay_min = round(start_delay_s / 60.0, 2)
+            max_gap_min = round(max([start_delay_s, end_gap_s, *internal_gaps]) / 60.0, 2)
+
+            if cov_pct < 50.0 or (dur_min >= 5.0 and delay_min >= max(3.0, 0.35 * dur_min)):
+                quality = "poor"
+            elif cov_pct < 80.0 or delay_min >= 2.0 or max_gap_min >= max(3.0, 0.05 * dur_min):
+                quality = "partial"
+            else:
+                quality = "good"
+
+            w["hr_sample_count"] = sample_cnt
+            w["hr_start_delay_min"] = delay_min
+            w["hr_coverage_pct"] = cov_pct
+            w["hr_max_gap_min"] = max_gap_min
+            w["hr_quality"] = quality
 
     # Combine all dates seen across health metrics
     all_dates = (

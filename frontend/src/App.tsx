@@ -140,7 +140,7 @@ export const App: React.FC = () => {
                 Climbing & Finger AI Coach
               </div>
               <div className="text-[11px] text-slate-400">
-                Dynamic Program + 3 Pillars + Gemini 4 Carbon / Neon / Opus
+                Dynamic Program + Conditioning + Gemini 4 Carbon / Neon
               </div>
             </div>
           </div>

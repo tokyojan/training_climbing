@@ -595,9 +595,12 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         assert r_status.status_code == 200
         st = r_status.json()
         assert st["agy_found"] is True
-        assert any(m["cli_model"] == "gemini-4-carbon-high" for m in st["models"])
-        assert any(m["cli_model"] == "gemini-4-carbon-medium" for m in st["models"])
-        assert any(m["cli_model"] == "claude-opus-5-5-high" for m in st["models"])
+        assert len(st["models"]) == 2
+        assert {m["id"] for m in st["models"]} == {"carbon_high", "neon"}
+        assert all(m["effort"] == "high" for m in st["models"])
+        assert any(m["label"] == "Gemini 4 Carbon" and m["cli_model"] == "gemini-4-carbon-high" for m in st["models"])
+        assert any(m["label"] == "Gemini 4 Neon" and m["cli_model"] == "gemini-4-neon-high" for m in st["models"])
+        assert not any(m["id"] in ("carbon_medium", "opus") for m in st["models"])
         assert "watch_reminder" in st and "needs_update" in st["watch_reminder"]
 
         r_dash = client.get("/api/dashboard")
@@ -724,7 +727,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v11" in docs_sw
+    assert "climblog-pwa-v12" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html
@@ -1018,3 +1021,331 @@ def test_daily_battery_and_checkin_verification(tmp_path: Path) -> None:
         assert bat["by_date"]["2026-12-16"]["verification_status"] == "masked_fatigue"
         assert bat["by_date"]["2026-12-17"]["verification_status"] == "watch_dip_feel_good"
         assert bat["by_date"]["2026-12-18"]["verification_status"] == "aligned_strained"
+
+
+def test_plan_vs_actual_and_hr_quality_detection(tmp_path: Path) -> None:
+    import io
+    from app.ai_coach import _build_coach_prompt
+    from app.parsers.apple_health import _parse_export_xml_stream
+    from app.parsers.climbing_notes import parse_climbing_note_text
+
+    # 1. Template snippet under a week header must NOT be parsed as a real climbing session
+    sample_note = """wk2651
+## 2026-12-15 (wk2651 Tue) | Spray Wall | 75m | RPE 7 | Pump 4
+Flags: feel good | Tendon: 0
+- Finger pickup: 3x4 @ 32.5kg
+wk2652
+Tuesday: Easy ARC
+"""
+    parsed = parse_climbing_note_text(sample_note)
+    assert not any(s["external_id"] == "notes-wk2651-weeknote" for s in parsed.sessions)
+    assert any(s["date"] == "2026-12-22" for s in parsed.sessions)
+
+    # 2. Synthetic Apple Health XML HR quality detection (good, partial, poor, missing)
+    hr_lines: list[str] = []
+    # Good workout: 10:00..10:10 (600s), samples every 10s
+    for sec in range(0, 600, 10):
+        mm, ss = divmod(sec, 60)
+        hr_lines.append(
+            f'<Record type="HKQuantityTypeIdentifierHeartRate" startDate="2026-12-17 10:{mm:02d}:{ss:02d} +0100" value="120"/>'
+        )
+    # Partial workout: 11:00..11:18 (18m), 4m start delay then every 10s (~77% cov)
+    for sec in range(240, 1080, 10):
+        mm, ss = divmod(sec, 60)
+        hr_lines.append(
+            f'<Record type="HKQuantityTypeIdentifierHeartRate" startDate="2026-12-17 11:{mm:02d}:{ss:02d} +0100" value="147"/>'
+        )
+    # Poor workout: 12:00..12:07:12 (7.2m), 5.7m start delay then every 10s (~21% cov)
+    for sec in range(342, 432, 10):
+        mm, ss = divmod(sec, 60)
+        hr_lines.append(
+            f'<Record type="HKQuantityTypeIdentifierHeartRate" startDate="2026-12-17 12:{mm:02d}:{ss:02d} +0100" value="144"/>'
+        )
+
+    xml_bytes = (
+        '<?xml version="1.0" encoding="UTF-8"?><HealthData>'
+        + "".join(hr_lines)
+        + '<Workout workoutActivityType="HKWorkoutActivityTypeClimbing" duration="10" startDate="2026-12-17 10:00:00 +0100" endDate="2026-12-17 10:10:00 +0100">'
+        '<WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="120" minimum="100" maximum="135"/>'
+        '</Workout>'
+        '<Workout workoutActivityType="HKWorkoutActivityTypeClimbing" duration="18" startDate="2026-12-17 11:00:00 +0100" endDate="2026-12-17 11:18:00 +0100">'
+        '<WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="147" minimum="116" maximum="180"/>'
+        '</Workout>'
+        '<Workout workoutActivityType="HKWorkoutActivityTypeClimbing" duration="7.2" startDate="2026-12-17 12:00:00 +0100" endDate="2026-12-17 12:07:12 +0100">'
+        '<WorkoutStatistics type="HKQuantityTypeIdentifierHeartRate" average="144" minimum="136" maximum="154"/>'
+        '</Workout>'
+        '<Workout workoutActivityType="HKWorkoutActivityTypeClimbing" duration="4.5" startDate="2026-12-17 09:00:00 +0100" endDate="2026-12-17 09:04:30 +0100"/>'
+        '</HealthData>'
+    ).encode("utf-8")
+
+    _d_rows, w_rows = _parse_export_xml_stream(io.BytesIO(xml_bytes))
+    by_start = {w["start_time"]: w for w in w_rows}
+    assert by_start["2026-12-17 10:00:00"]["hr_quality"] == "good"
+    assert by_start["2026-12-17 11:00:00"]["hr_quality"] == "partial"
+    assert by_start["2026-12-17 11:00:00"]["hr_start_delay_min"] == 4.0
+    assert by_start["2026-12-17 12:00:00"]["hr_quality"] == "poor"
+    assert by_start["2026-12-17 12:00:00"]["hr_coverage_pct"] < 50.0
+    assert by_start["2026-12-17 09:00:00"]["hr_quality"] == "missing"
+
+    # 3. Verify plan-vs-actual separation, mismatched-pillar status, HR exclusion & prompt warnings
+    iso_db = tmp_path / "plan_vs_actual.db"
+    init_db(iso_db)
+    with db_session(iso_db) as conn:
+        conn.execute(
+            "INSERT INTO program_weeks (week_code, date_range, start_date, phase_label, is_deload, week_notes) VALUES ('wk2651', 'Dec 14–20', '2026-12-14', 'Build', 0, '')"
+        )
+        conn.execute(
+            """
+            INSERT INTO program_sessions (
+                id, week_code, weekday, iso_weekday, date, is_deload,
+                session_type, drill_type, prescription_summary, include_finger, finger_prescription, status
+            ) VALUES (
+                'prog-wk2651-tuesday', 'wk2651', 'Tuesday', 2, '2026-12-15', 0,
+                'Endurance', 'arc', 'Planned pickups + ARC', 1, '3x4 @ 32.5kg', 'planned'
+            )
+            """
+        )
+        mismatched_entry = [
+            {
+                "id": "pva-climb-1",
+                "type": "climbing",
+                "date": "2026-12-15",
+                "session_type": "Power Endurance",
+                "drill_type": "double_laps",
+                "rope_mode": "Top Rope",
+                "rpe": 8,
+                "peak_pump": 8,
+                "feeling_strong": 3,
+                "adherence_status": "planned",
+                "notes": "Did PE instead of Endurance",
+            }
+        ]
+        _, c_rows = parse_pwa_payload(mismatched_entry)
+        upsert_climbing_sessions(conn, c_rows)
+        mark_matching_program_sessions(conn, mismatched_entry)
+        status_row = conn.execute(
+            "SELECT status FROM program_sessions WHERE id = 'prog-wk2651-tuesday'"
+        ).fetchone()
+        assert status_row["status"] == "modified"
+
+        # Add Watch workouts for 2026-12-15: one good (120 bpm), one poor (144 bpm)
+        upsert_watch_workouts(
+            conn,
+            [
+                {**by_start["2026-12-17 10:00:00"], "external_id": "w-good", "date": "2026-12-15", "start_time": "2026-12-15 10:00:00"},
+                {**by_start["2026-12-17 12:00:00"], "external_id": "w-poor", "date": "2026-12-15", "start_time": "2026-12-15 12:00:00"},
+            ],
+        )
+        cl = compute_climbing_with_watch(conn)["sessions"]
+        assert cl[0]["watch_hr_avg"] == 120.0
+        assert cl[0]["watch_hr_drift"] is None
+        assert cl[0]["watch_hr_quality"] == "poor"
+        assert "missed" in cl[0]["watch_hr_warning"].lower()
+
+        ctx = build_coach_context_pack(conn)
+        assert "TRAINING PLAN (INTENDED TARGETS ONLY" in ctx
+        assert "ACTUAL LOGGED FINGER SESSIONS (SOURCE OF TRUTH" in ctx
+        assert "ACTUAL LOGGED CLIMBING SESSIONS (SOURCE OF TRUTH" in ctx
+        assert "No actual finger sessions logged yet." in ctx
+        assert "[HR_QUALITY=poor" in ctx
+
+        prompt = _build_coach_prompt("weekly_review", "Review week", ctx)
+        assert "PLAN vs. ACTUAL LOGGING" in prompt
+        assert "WATCH HR QUALITY RULE" in prompt
+
+
+def test_conditioning_jetlag_finger_priority_travel_and_holiday(tmp_path: Path) -> None:
+    from app.ai_coach import parse_thecrag_url_metadata
+    from app.analytics import compute_training_priorities_and_travel, save_travel_mode_config
+
+    # 1. Verify /api/catalog exposes Conditioning pillar with 5 drills
+    with TestClient(app) as client:
+        r_cat = client.get("/api/catalog")
+        assert r_cat.status_code == 200
+        cond_drills = r_cat.json()["methods_by_type"].get("Conditioning", [])
+        assert len(cond_drills) == 5
+        cond_ids = {d["id"] for d in cond_drills}
+        assert "hip_thoracic_mobility" in cond_ids
+        assert "forearm_antagonist_prehab" in cond_ids
+
+        # Verify /api/travel-mode and /api/holiday endpoints persist & validate
+        orig_tm = client.get("/api/travel-mode").json()["travel_mode"]
+        orig_hol = client.get("/api/holiday").json()["config"]
+        try:
+            r_tm = client.put(
+                "/api/travel-mode",
+                json={
+                    "enabled": True,
+                    "destination": "Test Trip",
+                    "equipment": {
+                        "portable_finger_block": True,
+                        "boulder_wall": True,
+                        "moonboard_or_system_board": False,
+                        "rope_lead_or_tr": False,
+                        "auto_belay": False,
+                        "spray_wall": False,
+                        "pullup_bar_or_hangboard": True,
+                    },
+                },
+            )
+            assert r_tm.status_code == 200
+            assert r_tm.json()["travel_mode"]["enabled"] is True
+
+            r_hol = client.put(
+                "/api/holiday",
+                json={
+                    "thecrag_url": "https://www.thecrag.com/en/climbing/spain/siurana",
+                    "location": "Siurana",
+                    "effective_climbing_days": 6,
+                    "jetlag_on_arrival": True,
+                    "target_onsight_grade": "6b",
+                    "target_redpoint_grade": "7a",
+                    "route_styles": ["Vertical / Technical Edges"],
+                    "trip_focus": "balanced",
+                },
+            )
+            assert r_hol.status_code == 200
+            hol_data = r_hol.json()
+            assert hol_data["config"]["effective_climbing_days"] == 6
+            assert hol_data["crag_preview"]["country"] == "Spain"
+            assert hol_data["crag_preview"]["area"] == "Siurana"
+        finally:
+            client.put("/api/travel-mode", json=orig_tm)
+            client.put("/api/holiday", json=orig_hol)
+
+    # 2. Verify URL parser rejects non-theCrag hosts safely without network call
+    bad_meta = parse_thecrag_url_metadata("https://example.com/climbing/spain/siurana", fetch_live=False)
+    assert bad_meta["valid_url"] is False
+    good_meta = parse_thecrag_url_metadata("https://www.thecrag.com/en/climbing/spain/siurana", fetch_live=False)
+    assert good_meta["valid_url"] is True
+    assert good_meta["breadcrumb"] == "Spain > Siurana"
+
+    # 3. Verify Watch IANA timezone shift triggers 7-day jet-lag window & >7d finger detraining resets on MoonBoard
+    iso_db = tmp_path / "travel_priority.db"
+    init_db(iso_db)
+    with db_session(iso_db) as conn:
+        upsert_watch_workouts(
+            conn,
+            [
+                {
+                    "external_id": "tz-1",
+                    "date": "2026-12-01",
+                    "start_time": "2026-12-01 18:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 60.0,
+                    "active_kcal": None,
+                    "hr_avg": None,
+                    "hr_min": None,
+                    "hr_max": None,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "Asia/Tokyo",
+                    "indoor": 1,
+                },
+                {
+                    "external_id": "tz-2",
+                    "date": "2026-12-08",
+                    "start_time": "2026-12-08 18:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 45.0,
+                    "active_kcal": None,
+                    "hr_avg": None,
+                    "hr_min": None,
+                    "hr_max": None,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "Europe/Rome",
+                    "indoor": 1,
+                },
+            ],
+        )
+        upsert_finger_sessions(
+            conn,
+            [
+                {
+                    "external_id": "f-old",
+                    "date": "2026-12-01",
+                    "week_code": "wk2649",
+                    "source": "pwa",
+                    "protocol_type": "pickup_block",
+                    "grip_type": "half crimp",
+                    "edge_mm": 10.0,
+                    "sets": 3,
+                    "reps": 4,
+                    "weight_kg": 32.5,
+                    "hold_sec": 3.0,
+                    "rest_sec": 180,
+                    "rir_left": 2.0,
+                    "rir_right": 2.0,
+                    "feeling_strong": 4,
+                    "sleep_ok": 1,
+                    "watch_sleep_score": None,
+                    "is_deload": 0,
+                    "warmup_ok": 1,
+                    "adherence_status": "planned",
+                    "tendon_left": 0,
+                    "tendon_right": 0,
+                    "pain_notes": "",
+                    "completed": 1,
+                    "raw_notes": "",
+                }
+            ],
+        )
+        save_travel_mode_config(
+            conn,
+            {
+                "enabled": True,
+                "equipment": {
+                    "portable_finger_block": True,
+                    "boulder_wall": True,
+                    "moonboard_or_system_board": False,
+                    "rope_lead_or_tr": False,
+                    "auto_belay": False,
+                    "spray_wall": False,
+                    "pullup_bar_or_hangboard": True,
+                },
+            },
+        )
+        sample_ps = [
+            {
+                "id": "ps-1",
+                "week_code": "wk2650",
+                "weekday": "Tuesday",
+                "iso_weekday": 2,
+                "date": "2026-12-10",
+                "is_deload": 0,
+                "session_type": "Endurance",
+                "drill_type": "arc",
+                "rope_mode": "Spray Wall",
+                "prescription_summary": "2x20m ARC",
+                "include_finger": 1,
+            }
+        ]
+        pr = compute_training_priorities_and_travel(conn, ref_date="2026-12-10", program_sessions=sample_ps)
+        assert pr["jetlag_status"]["active"] is True
+        assert pr["jetlag_status"]["phase"] == "acute"
+        assert pr["jetlag_status"]["day_index"] == 3
+        assert pr["finger_priority"]["status"] == "overdue"
+        assert pr["travel_swaps_by_session"]["ps-1"][0]["drill_type"] == "continuous_endurance"
+
+        # Add a MoonBoard substitute on 2026-12-09 -> finger priority resets to on_track
+        _, sub_rows = parse_pwa_payload(
+            [
+                {
+                    "id": "c-mb",
+                    "type": "climbing",
+                    "date": "2026-12-09",
+                    "session_type": "Strength",
+                    "drill_type": "moonboard",
+                    "rope_mode": "MoonBoard",
+                    "rpe": 8,
+                    "peak_pump": 3,
+                    "feeling_strong": 4,
+                    "notes": "Board session",
+                }
+            ]
+        )
+        upsert_climbing_sessions(conn, sub_rows)
+        pr_after = compute_training_priorities_and_travel(conn, ref_date="2026-12-10", program_sessions=sample_ps)
+        assert pr_after["finger_priority"]["status"] == "on_track"
+        assert pr_after["finger_priority"]["effective_days_since"] == 1

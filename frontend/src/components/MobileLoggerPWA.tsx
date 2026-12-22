@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRightLeft,
   BatteryCharging,
   BatteryFull,
   BatteryLow,
@@ -19,6 +20,7 @@ import {
   Mountain,
   Pause,
   Pencil,
+  Plane,
   Play,
   RotateCcw,
   Share2,
@@ -52,6 +54,13 @@ import {
   type AdherenceStatus,
 } from '../lib/loggerWorkflows';
 import { computeClientDailyBattery } from '../lib/batteryEngine';
+import {
+  computeClientFingerAndJetlagStatus,
+  loadTravelModeConfig,
+  recommendTravelSwaps,
+  saveTravelModeConfig,
+  TRAVEL_EQUIPMENT_LABELS,
+} from '../lib/travelPriorityEngine';
 import {
   addOfflineEntry,
   buildExportPayloadJson,
@@ -95,6 +104,9 @@ import type {
   ProgramWeek,
   SessionPillar,
   SleepFeeling,
+  TravelEquipment,
+  TravelModeConfig,
+  TravelSwapOption,
 } from '../types';
 
 interface MobileLoggerPWAProps {
@@ -149,6 +161,8 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   const [checkinsByDate, setCheckinsByDate] = useState<Record<string, OfflineDailyCheckin>>(() =>
     loadOfflineCheckins()
   );
+  const [travelMode, setTravelMode] = useState<TravelModeConfig>(() => loadTravelModeConfig());
+  const [showTravelDrawer, setShowTravelDrawer] = useState(false);
   const [syncedBattery, setSyncedBattery] = useState<DailyBatteryPayload | null>(() =>
     loadOfflineBatterySnapshot()
   );
@@ -247,6 +261,10 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             setProgramWeeks(p.weeks);
             saveOfflineProgram(p.weeks, 'mac_sync');
             setCustomPlanActive(true);
+          }
+          if (p.travel_mode) {
+            setTravelMode(p.travel_mode);
+            saveTravelModeConfig(p.travel_mode);
           }
         })
         .catch(() => {});
@@ -412,6 +430,39 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
     () => findOfflineSuggestionForDate(programWeeks, activeDate),
     [programWeeks, activeDate]
   );
+  const priorityStatus = useMemo(
+    () => computeClientFingerAndJetlagStatus({ entries, travelMode, targetDate: activeDate }),
+    [entries, travelMode, activeDate]
+  );
+  const activeTravelSwaps = useMemo(() => {
+    const targetPs = suggestion.exact || suggestion.thisWeekSessions[0];
+    if (!targetPs) return [];
+    return recommendTravelSwaps(targetPs, travelMode, priorityStatus.finger, priorityStatus.jetlag);
+  }, [suggestion, travelMode, priorityStatus]);
+
+  const updateMobileTravelMode = (next: TravelModeConfig) => {
+    setTravelMode(next);
+    saveTravelModeConfig(next);
+    if (!isStandalonePwa) {
+      api.updateTravelMode(next).catch(() => {});
+    }
+  };
+
+  const applyMobileTravelSwap = (sw: TravelSwapOption) => {
+    setTab('climbing');
+    setCType(sw.session_type);
+    const meta = findMethodMeta(sw.drill_type);
+    setCDrill(sw.drill_type);
+    setCRopeMode(sw.rope_mode);
+    setCIndoor(sw.rope_mode !== 'Outdoor Lead');
+    resetSetLogsForDrill(sw.drill_type);
+    if (meta?.defaultRestMin) setCRestMin(meta.defaultRestMin);
+    setCAdherence('modified');
+    setCChangedMode(true);
+    setCDeviationReason('Traveling Mode — equipment swap');
+    setShowTravelDrawer(false);
+    showToast(`Switched to ${sw.label}`);
+  };
   const latestHealthDay = useMemo(() => {
     const keys = Object.keys(healthByDate).sort();
     return keys.length > 0 ? healthByDate[keys[keys.length - 1]] : null;
@@ -718,6 +769,15 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
       saveOfflineBatterySnapshot(bat);
       setSyncedBattery(bat);
       msgs.push(`Battery ${bat.today.score}%`);
+    }
+
+    if (obj.travel_mode && typeof obj.travel_mode === 'object') {
+      const tm = obj.travel_mode as TravelModeConfig;
+      if (tm.equipment) {
+        saveTravelModeConfig(tm);
+        setTravelMode(tm);
+        msgs.push('Traveling Mode');
+      }
     }
 
     return msgs.length > 0 ? `Synced ${msgs.join(' + ')} onto this phone!` : null;
@@ -1103,12 +1163,143 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 {suggestion.week?.phase_label || 'Program'}
               </span>
             </div>
-            {suggestion.week?.is_deload ? (
-              <span className="rounded bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-cyan-300">
-                De-load Week
-              </span>
-            ) : null}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowTravelDrawer((v) => !v)}
+                className={`flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-semibold ${
+                  travelMode.enabled
+                    ? 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200'
+                    : 'border-slate-700 bg-slate-900 text-slate-300'
+                }`}
+              >
+                <Plane className="h-3 w-3" />
+                {travelMode.enabled ? 'Travel ON' : 'Travel'}
+              </button>
+              {suggestion.week?.is_deload ? (
+                <span className="rounded bg-cyan-500/20 px-2 py-0.5 text-[10px] font-bold uppercase text-cyan-300">
+                  De-load
+                </span>
+              ) : null}
+            </div>
           </div>
+
+          {(priorityStatus.finger.status !== 'on_track' || priorityStatus.jetlag.active) && (
+            <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+              {priorityStatus.finger.status !== 'on_track' && (
+                <span
+                  className={`rounded-md px-2 py-0.5 font-semibold ${
+                    priorityStatus.finger.status === 'overdue'
+                      ? 'bg-rose-500/20 text-rose-200'
+                      : 'bg-amber-500/20 text-amber-200'
+                  }`}
+                >
+                  P1 Finger:{' '}
+                  {priorityStatus.finger.effective_days_since !== null
+                    ? `${priorityStatus.finger.effective_days_since}d ago`
+                    : 'none yet'}{' '}
+                  (&gt;7d Guard)
+                </span>
+              )}
+              {priorityStatus.jetlag.active && (
+                <span className="rounded-md bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-200">
+                  Jet-Lag Day {priorityStatus.jetlag.day_index}/7
+                </span>
+              )}
+            </div>
+          )}
+
+          {showTravelDrawer && (
+            <div className="mt-2.5 space-y-2.5 rounded-xl border border-cyan-500/30 bg-slate-950/80 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-cyan-200">
+                  Available Gym Equipment
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMobileTravelMode({
+                        ...travelMode,
+                        enabled: true,
+                        equipment: {
+                          portable_finger_block: true,
+                          boulder_wall: true,
+                          moonboard_or_system_board: false,
+                          rope_lead_or_tr: false,
+                          auto_belay: false,
+                          spray_wall: false,
+                          pullup_bar_or_hangboard: true,
+                        },
+                      })
+                    }
+                    className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-200"
+                  >
+                    Boulder Only
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateMobileTravelMode({
+                        ...travelMode,
+                        enabled: !travelMode.enabled,
+                      })
+                    }
+                    className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-200"
+                  >
+                    {travelMode.enabled ? 'Disable' : 'Enable'}
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {TRAVEL_EQUIPMENT_LABELS.map(({ key, label }) => {
+                  const checked = Boolean(travelMode.equipment[key as keyof TravelEquipment]);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() =>
+                        updateMobileTravelMode({
+                          ...travelMode,
+                          enabled: true,
+                          equipment: { ...travelMode.equipment, [key]: !checked },
+                        })
+                      }
+                      className={`rounded-md border px-2 py-1 text-[10px] font-medium ${
+                        checked
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-slate-800 bg-slate-900 text-slate-500 line-through'
+                      }`}
+                    >
+                      {checked ? '✓ ' : ''}
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              {activeTravelSwaps.length > 0 && (
+                <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                    1-Tap Goal-Preserving Switches
+                  </div>
+                  {activeTravelSwaps.map((sw) => (
+                    <button
+                      key={sw.id}
+                      type="button"
+                      onClick={() => applyMobileTravelSwap(sw)}
+                      className="flex w-full items-start justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 p-2 text-left active:scale-[0.99]"
+                    >
+                      <div>
+                        <div className="text-[11px] font-semibold text-white">{sw.label}</div>
+                        <div className="text-[10px] text-slate-400">{sw.dose_summary}</div>
+                      </div>
+                      <ArrowRightLeft className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-300" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {suggestion.exact ? (
             <div className="mt-2 space-y-2">
@@ -1272,11 +1463,11 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             </div>
           )}
 
-          {/* 3 Primary Session Types */}
+          {/* 4 Primary Session Types */}
           <div>
             <label className="text-xs font-medium text-slate-400">1. Session Type</label>
-            <div className="mt-1.5 grid grid-cols-3 gap-1.5 text-xs">
-              {(['Endurance', 'Power Endurance', 'Strength'] as SessionPillar[]).map((pillar) => (
+            <div className="mt-1.5 grid grid-cols-2 gap-1.5 text-xs sm:grid-cols-4">
+              {(['Endurance', 'Power Endurance', 'Strength', 'Conditioning'] as SessionPillar[]).map((pillar) => (
                 <button
                   key={pillar}
                   onClick={() => handleSelectSessionType(pillar)}
@@ -1286,6 +1477,8 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                         ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
                         : pillar === 'Power Endurance'
                         ? 'border-amber-400 bg-amber-500/20 text-amber-200'
+                        : pillar === 'Conditioning'
+                        ? 'border-teal-400 bg-teal-500/20 text-teal-200'
                         : 'border-violet-400 bg-violet-500/20 text-violet-200'
                       : 'border-slate-800 bg-slate-950 text-slate-400'
                   }`}

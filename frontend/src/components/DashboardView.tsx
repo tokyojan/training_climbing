@@ -146,7 +146,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <div className="rounded-2xl border border-slate-800 bg-[#111827] p-5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-              Feeling Strong & 3 Pillars
+              Feeling Strong &amp; Pillars
             </span>
             <Flame className="h-4 w-4 text-emerald-400" />
           </div>
@@ -159,7 +159,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mt-2 text-[11px] text-slate-400">
             End <span className="text-emerald-300">{kpis.pillar_counts?.Endurance ?? 0}</span> · PE{' '}
             <span className="text-amber-300">{kpis.pillar_counts?.['Power Endurance'] ?? 0}</span> · Str{' '}
-            <span className="text-violet-300">{kpis.pillar_counts?.Strength ?? 0}</span>
+            <span className="text-violet-300">{kpis.pillar_counts?.Strength ?? 0}</span> · Cond{' '}
+            <span className="text-teal-300">{kpis.pillar_counts?.Conditioning ?? 0}</span>
           </div>
         </div>
       </div>

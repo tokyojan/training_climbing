@@ -4,9 +4,689 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
-from datetime import date, datetime
+from copy import deepcopy
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.db import get_setting, set_setting
+
+DEFAULT_TRAVEL_MODE_CONFIG: dict[str, Any] = {
+    "enabled": False,
+    "destination": "",
+    "international_arrival_date": None,
+    "timezone_shift_hours": 0,
+    "equipment": {
+        "portable_finger_block": True,
+        "boulder_wall": True,
+        "moonboard_or_system_board": False,
+        "rope_lead_or_tr": False,
+        "auto_belay": False,
+        "spray_wall": False,
+        "pullup_bar_or_hangboard": True,
+    },
+}
+
+DEFAULT_CLIMBING_HOLIDAY_CONFIG: dict[str, Any] = {
+    "thecrag_url": "",
+    "location": "",
+    "start_date": "",
+    "end_date": "",
+    "effective_climbing_days": 5,
+    "jetlag_on_arrival": False,
+    "target_onsight_grade": "6a+–6b+",
+    "target_redpoint_grade": "6c–7a+",
+    "route_styles": ["Steep Tufas & Jugs", "Long Sustained Pitches (30m+)"],
+    "trip_focus": "balanced",
+    "climate_conditions": "mild",
+    "has_portable_block": True,
+    "extra_notes": "",
+    "last_conversation_id": None,
+}
+
+FINGER_SUBSTITUTE_DRILLS = {"moonboard", "prepared_limit", "max_bouldering", "lockoff_tension"}
+
+
+def get_travel_mode_config(conn: sqlite3.Connection) -> dict[str, Any]:
+    cfg = deepcopy(DEFAULT_TRAVEL_MODE_CONFIG)
+    raw = get_setting(conn, "travel_mode_config", "")
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                cfg["enabled"] = bool(loaded.get("enabled", False))
+                cfg["destination"] = str(loaded.get("destination") or "")
+                arr = loaded.get("international_arrival_date")
+                cfg["international_arrival_date"] = str(arr)[:10] if arr else None
+                try:
+                    cfg["timezone_shift_hours"] = int(loaded.get("timezone_shift_hours") or 0)
+                except (TypeError, ValueError):
+                    cfg["timezone_shift_hours"] = 0
+                eq = loaded.get("equipment")
+                if isinstance(eq, dict):
+                    for k in cfg["equipment"]:
+                        if k in eq:
+                            cfg["equipment"][k] = bool(eq[k])
+        except json.JSONDecodeError:
+            pass
+    return cfg
+
+
+def save_travel_mode_config(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    cur = get_travel_mode_config(conn)
+    if "enabled" in payload:
+        cur["enabled"] = bool(payload["enabled"])
+    if "destination" in payload:
+        cur["destination"] = str(payload.get("destination") or "").strip()
+    if "international_arrival_date" in payload:
+        arr = str(payload.get("international_arrival_date") or "").strip()
+        if arr:
+            try:
+                date.fromisoformat(arr[:10])
+                cur["international_arrival_date"] = arr[:10]
+            except ValueError:
+                cur["international_arrival_date"] = None
+        else:
+            cur["international_arrival_date"] = None
+    if "timezone_shift_hours" in payload:
+        try:
+            cur["timezone_shift_hours"] = max(0, min(14, int(payload.get("timezone_shift_hours") or 0)))
+        except (TypeError, ValueError):
+            cur["timezone_shift_hours"] = 0
+    if isinstance(payload.get("equipment"), dict):
+        for k in cur["equipment"]:
+            if k in payload["equipment"]:
+                cur["equipment"][k] = bool(payload["equipment"][k])
+    set_setting(conn, "travel_mode_config", json.dumps(cur))
+    return cur
+
+
+def get_climbing_holiday_config(conn: sqlite3.Connection) -> dict[str, Any]:
+    cfg = deepcopy(DEFAULT_CLIMBING_HOLIDAY_CONFIG)
+    raw = get_setting(conn, "climbing_holiday_config", "")
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, dict):
+                for k, default_v in DEFAULT_CLIMBING_HOLIDAY_CONFIG.items():
+                    if k in loaded and loaded[k] is not None:
+                        if k == "effective_climbing_days":
+                            try:
+                                cfg[k] = max(1, min(30, int(loaded[k])))
+                            except (TypeError, ValueError):
+                                cfg[k] = default_v
+                        elif k == "route_styles" and isinstance(loaded[k], list):
+                            cfg[k] = [str(x).strip() for x in loaded[k] if str(x).strip()]
+                        elif k in ("jetlag_on_arrival", "has_portable_block"):
+                            cfg[k] = bool(loaded[k])
+                        elif k == "last_conversation_id":
+                            try:
+                                cfg[k] = int(loaded[k]) if loaded[k] else None
+                            except (TypeError, ValueError):
+                                cfg[k] = None
+                        else:
+                            cfg[k] = str(loaded[k])
+        except json.JSONDecodeError:
+            pass
+    return cfg
+
+
+def save_climbing_holiday_config(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    cur = get_climbing_holiday_config(conn)
+    for k in (
+        "thecrag_url",
+        "location",
+        "start_date",
+        "end_date",
+        "target_onsight_grade",
+        "target_redpoint_grade",
+        "trip_focus",
+        "climate_conditions",
+        "extra_notes",
+    ):
+        if k in payload and payload[k] is not None:
+            cur[k] = str(payload[k]).strip()
+    if cur["trip_focus"] not in ("onsight_volume", "balanced", "redpoint_project"):
+        cur["trip_focus"] = "balanced"
+    if cur["climate_conditions"] not in ("hot_humid", "mild", "cool_crisp"):
+        cur["climate_conditions"] = "mild"
+    if "effective_climbing_days" in payload and payload["effective_climbing_days"] is not None:
+        try:
+            cur["effective_climbing_days"] = max(1, min(30, int(payload["effective_climbing_days"])))
+        except (TypeError, ValueError):
+            pass
+    if "route_styles" in payload and isinstance(payload["route_styles"], list):
+        cur["route_styles"] = [str(x).strip() for x in payload["route_styles"] if str(x).strip()]
+    if "jetlag_on_arrival" in payload:
+        cur["jetlag_on_arrival"] = bool(payload["jetlag_on_arrival"])
+    if "has_portable_block" in payload:
+        cur["has_portable_block"] = bool(payload["has_portable_block"])
+    if "last_conversation_id" in payload:
+        try:
+            cur["last_conversation_id"] = int(payload["last_conversation_id"]) if payload["last_conversation_id"] else None
+        except (TypeError, ValueError):
+            cur["last_conversation_id"] = None
+    set_setting(conn, "climbing_holiday_config", json.dumps(cur))
+    return cur
+
+
+def _tz_offset_hours(tz_str: str | None, on_date: str | None = None) -> float | None:
+    if not tz_str:
+        return None
+    s = str(tz_str).strip()
+    m = re.match(r"^([+-])(\d{2}):?(\d{2})$", s)
+    if m:
+        sign = 1.0 if m.group(1) == "+" else -1.0
+        return sign * (int(m.group(2)) + int(m.group(3)) / 60.0)
+    try:
+        tz = ZoneInfo(s)
+        d = date.fromisoformat((on_date or date.today().isoformat())[:10])
+        dt = datetime(d.year, d.month, d.day, 12, 0, tzinfo=tz)
+        off = dt.utcoffset()
+        return off.total_seconds() / 3600.0 if off is not None else None
+    except Exception:
+        return None
+
+
+def _conditioning_addon_for_session(ps: dict[str, Any], jetlag_active: bool) -> dict[str, str]:
+    stype = str(ps.get("session_type") or "Endurance")
+    if ps.get("is_deload") or jetlag_active:
+        return {
+            "drill_id": "active_recovery_stretching",
+            "label": "Hip/Thoracic Flow + Evening Stretch & Nasal Breathing",
+            "duration_min": "15–20 min",
+            "reason": "Down-regulates stress and restores range of motion during de-load or jet-lag recovery.",
+        }
+    if stype == "Power Endurance":
+        return {
+            "drill_id": "climbing_core_tension",
+            "label": "Core Tension + Forearm Extensor Reset",
+            "duration_min": "12–15 min",
+            "reason": "Reinforces steep body tension and balances heavy gripping after pumped route sets.",
+        }
+    if stype == "Strength":
+        return {
+            "drill_id": "shoulder_scapular_stability",
+            "label": "Scapular Pulls, Rotator Cuff & Push Balance",
+            "duration_min": "15 min",
+            "reason": "Supports lock-off stability and offsets intense pulling volume.",
+        }
+    if stype == "Conditioning":
+        return {
+            "drill_id": str(ps.get("drill_type") or "hip_thoracic_mobility"),
+            "label": "Dedicated Mobility & Antagonist Session",
+            "duration_min": "20–30 min",
+            "reason": "Keeps hips, thoracic spine, elbows, and shoulders resilient between climbing blocks.",
+        }
+    return {
+        "drill_id": "forearm_antagonist_prehab",
+        "label": "Forearm Extensors + Hip/Thoracic Mobility",
+        "duration_min": "10–15 min",
+        "reason": "Pairs smoothly with low-pump ARC to protect elbows and open hips for high steps.",
+    }
+
+
+def _recommend_travel_swaps(
+    ps: dict[str, Any],
+    travel_cfg: dict[str, Any],
+    finger_priority: dict[str, Any],
+    jetlag_status: dict[str, Any],
+) -> list[dict[str, Any]]:
+    eq = travel_cfg.get("equipment") or {}
+    has_block = bool(eq.get("portable_finger_block", True))
+    has_boulder = bool(eq.get("boulder_wall", True))
+    has_board = bool(eq.get("moonboard_or_system_board", False))
+    has_rope = bool(eq.get("rope_lead_or_tr", False))
+    has_auto = bool(eq.get("auto_belay", False))
+    has_spray = bool(eq.get("spray_wall", False))
+    has_hang = bool(eq.get("pullup_bar_or_hangboard", True))
+
+    stype = str(ps.get("session_type") or "Endurance")
+    drill = str(ps.get("drill_type") or "arc")
+    finger_urgent = finger_priority.get("status") in ("due_soon", "overdue")
+    swaps: list[dict[str, Any]] = []
+
+    if stype == "Endurance":
+        needs_spray_or_auto = drill in ("arc", "continuous_endurance", "moves_300") and not (has_spray or has_auto)
+        if needs_spray_or_auto or not travel_cfg.get("enabled"):
+            if has_boulder:
+                swaps.append({
+                    "id": f"{ps['id']}-swap-updown",
+                    "label": "Up-Down Easy Boulder Loops (ARC Substitute)",
+                    "session_type": "Endurance",
+                    "drill_type": "continuous_endurance",
+                    "rope_mode": "Boulder",
+                    "dose_summary": "Pick 3–4 easy V0–V2 boulders; climb up & downclimb 60–90s on / 30–40s walk-off for 2 × 15–18 min (8m rest), keeping Pump ≤ 3–4/10.",
+                    "why_it_fits": "Gives the same forearm aerobic blood-flow stimulus when no Spray Wall or Auto-Belay is available.",
+                    "preserves_finger_stimulus": False,
+                })
+                swaps.append({
+                    "id": f"{ps['id']}-swap-traverse",
+                    "label": "Perimeter Boulder Traverse Circles",
+                    "session_type": "Endurance",
+                    "drill_type": "endurance_circles",
+                    "rope_mode": "Traverse",
+                    "dose_summary": "4–5 × 5 min continuous easy horizontal loops, 2m rest, quiet feet & Pump ≤ 3–4/10.",
+                    "why_it_fits": "Works on almost any gym wall with zero partner or auto-belay required.",
+                    "preserves_finger_stimulus": False,
+                })
+            if has_rope:
+                swaps.append({
+                    "id": f"{ps['id']}-swap-mileage",
+                    "label": "Easy Single-Pitch Route Mileage",
+                    "session_type": "Endurance",
+                    "drill_type": "easy_mileage",
+                    "rope_mode": "Lead",
+                    "dose_summary": "5–6 relaxed single pitches 3 grades below max with 30s shakeouts, Pump ≤ 4/10.",
+                    "why_it_fits": "Maintains outdoor-specific clipping rhythm and pacing at a rope gym.",
+                    "preserves_finger_stimulus": False,
+                })
+        if not has_boulder and not has_rope and not has_auto and not has_spray:
+            swaps.append({
+                "id": f"{ps['id']}-swap-hotel",
+                "label": ("Portable Pickup Block P1 + " if has_block else "") + "25m Hip/Thoracic Yoga & Core Flow",
+                "session_type": "Conditioning",
+                "drill_type": "hip_thoracic_mobility",
+                "rope_mode": "Rest Day / Hotel",
+                "dose_summary": (
+                    "P1: 3×3 crisp 10mm pickups (RIR 2–3, 3.5m rest) · P3: 20m hip/thoracic flow + evening stretch."
+                    if has_block
+                    else "20–25m dynamic hip/thoracic flow + 10m forearm extensors & slow nasal breathing."
+                ),
+                "why_it_fits": "Protects finger strength & mobility when you have no gym access while traveling.",
+                "preserves_finger_stimulus": has_block,
+            })
+
+    elif stype == "Power Endurance":
+        if jetlag_status.get("phase") == "acute":
+            swaps.append({
+                "id": f"{ps['id']}-swap-jetlag-downshift",
+                "label": "Jet-Lag Recovery Downshift (Easy Loops + Stretch)",
+                "session_type": "Endurance",
+                "drill_type": "easy_mileage" if has_rope else "continuous_endurance",
+                "rope_mode": "Lead" if has_rope else ("Boulder" if has_boulder else "Rest Day / Hotel"),
+                "dose_summary": "Swap heavy PE during acute jet-lag (Days 1–3) for 30–40 min easy climbing (Pump ≤ 3–4/10) + 15m evening static stretch.",
+                "why_it_fits": f"Respects Day {jetlag_status.get('day_index')}/7 of international jet-lag recovery without digging a fatigue hole.",
+                "preserves_finger_stimulus": False,
+            })
+        if has_boulder and (not has_rope or not has_spray or not travel_cfg.get("enabled")):
+            swaps.append({
+                "id": f"{ps['id']}-swap-4x4",
+                "label": "Timed Boulder 4×4 (1-Min Starts)",
+                "session_type": "Power Endurance",
+                "drill_type": "boulder_4x4_horst",
+                "rope_mode": "Boulder",
+                "dose_summary": "4 boulders 2–3 V-grades below max; 1-min starts × 4 reps, 4m full rest between boulders (trim to 3 boulders if jet-lagged).",
+                "why_it_fits": "Replaces rope Double Laps cleanly at a boulder-only travel gym with zero belay partner needed.",
+                "preserves_finger_stimulus": False,
+            })
+            swaps.append({
+                "id": f"{ps['id']}-swap-circuit20",
+                "label": "15–20 Move Linked Boulder Circuit",
+                "session_type": "Power Endurance",
+                "drill_type": "circuit_15_20",
+                "rope_mode": "Boulder",
+                "dose_summary": "4 × 15–20 linked steep moves (Pump 7–8/10), strict 4m rest between sets.",
+                "why_it_fits": "Simulates a sustained sport-route crux section on any steep boulder wall.",
+                "preserves_finger_stimulus": False,
+            })
+        if not has_boulder and not has_rope:
+            swaps.append({
+                "id": f"{ps['id']}-swap-hotel-pe",
+                "label": "Hotel Core Tension + Forearm Antagonists",
+                "session_type": "Conditioning",
+                "drill_type": "climbing_core_tension",
+                "rope_mode": "Floor / Mat",
+                "dose_summary": (
+                    "Light 7:3 block/hang repeaters (2–3 sets, avoid max pump if jet-lagged) + 15m hollow-body & posterior-chain tension."
+                    if (has_block or has_hang)
+                    else "15m climbing core tension + 10m forearm extensors & static stretch."
+                ),
+                "why_it_fits": "Keeps tension & connective tissue active with no climbing wall available.",
+                "preserves_finger_stimulus": bool(has_block or has_hang),
+            })
+
+    elif stype == "Strength":
+        if has_board:
+            swaps.append({
+                "id": f"{ps['id']}-swap-board",
+                "label": "MoonBoard / System Board Strength (Finger Substitute)",
+                "session_type": "Strength",
+                "drill_type": "moonboard",
+                "rope_mode": "MoonBoard",
+                "dose_summary": "6–8 crisp tries across 2–3 benchmarks, full 4–5m rests. Stop immediately when snap drops.",
+                "why_it_fits": "Counts as a full high-recruitment finger stimulus when you don't have a pickup block.",
+                "preserves_finger_stimulus": True,
+            })
+        if has_boulder:
+            swaps.append({
+                "id": f"{ps['id']}-swap-limit",
+                "label": "Prepared Limit Bouldering (Small-Edge Focus)",
+                "session_type": "Strength",
+                "drill_type": "prepared_limit",
+                "rope_mode": "Boulder",
+                "dose_summary": "2–3 hard 4–6 move problems on crisp edges, 8–10 total quality tries, ≥4m rest.",
+                "why_it_fits": "Preserves maximum finger recruitment & steep tension on travel boulders.",
+                "preserves_finger_stimulus": True,
+            })
+        if not has_boulder and not has_board:
+            swaps.append({
+                "id": f"{ps['id']}-swap-hotel-str",
+                "label": ("Portable Block Max-Recruitment + " if has_block else "") + "Scapular & Core Stability",
+                "session_type": "Conditioning",
+                "drill_type": "shoulder_scapular_stability",
+                "rope_mode": "Floor / Mat",
+                "dose_summary": (
+                    "P1: 3×3–4 @ 10mm pickup block (RIR 2, 4m rest) + P3: scapular pulls, cuff & push balance (15m)."
+                    if has_block
+                    else "3×8–10 scapular pulls/push-ups + core tension to maintain pulling readiness."
+                ),
+                "why_it_fits": "Safeguards top-end strength and shoulder balance during gym-free travel.",
+                "preserves_finger_stimulus": has_block,
+            })
+
+    # If finger detraining window is urgent and user lacks a portable block, suggest a board/hang substitute first
+    if (ps.get("include_finger") or finger_urgent) and not has_block:
+        if has_board and not any(s["drill_type"] == "moonboard" for s in swaps):
+            swaps.insert(0, {
+                "id": f"{ps['id']}-swap-finger-board",
+                "label": "Finger Maintenance via MoonBoard / System Board",
+                "session_type": "Strength",
+                "drill_type": "moonboard",
+                "rope_mode": "MoonBoard",
+                "dose_summary": "6 crisp tries on 2 small-edge problems (4–5m rest) while fresh to reset your 7-day finger clock.",
+                "why_it_fits": "Protects finger strength without needing a portable pickup block.",
+                "preserves_finger_stimulus": True,
+            })
+        elif has_boulder and not any(s["preserves_finger_stimulus"] for s in swaps):
+            swaps.insert(0, {
+                "id": f"{ps['id']}-swap-finger-limit",
+                "label": "Finger Maintenance via Steep Edge Boulders",
+                "session_type": "Strength",
+                "drill_type": "prepared_limit",
+                "rope_mode": "Boulder",
+                "dose_summary": "4–6 crisp tries on positive small-edge problems (4m rest) before any endurance work.",
+                "why_it_fits": "Resets your >7-day finger recruitment window when traveling without a pickup block.",
+                "preserves_finger_stimulus": True,
+            })
+
+    return swaps[:3]
+
+
+def _build_session_priority_stack(
+    ps: dict[str, Any],
+    finger_priority: dict[str, Any],
+    jetlag_status: dict[str, Any],
+    is_next_session: bool,
+) -> list[dict[str, Any]]:
+    stype = str(ps.get("session_type") or "Endurance")
+    urgent_finger = finger_priority.get("status") in ("due_soon", "overdue")
+    include_finger = bool(ps.get("include_finger"))
+    include_p1_finger = include_finger or (urgent_finger and is_next_session)
+    addon = _conditioning_addon_for_session(ps, bool(jetlag_status.get("active")))
+
+    stack: list[dict[str, Any]] = []
+    if include_p1_finger:
+        detail = (
+            str(ps.get("finger_prescription"))
+            if ps.get("finger_prescription")
+            else "10mm Half-Crimp Pickups 3×3–4 @ RIR 2 (3.5–4m rest), OR substitute 6–8 crisp MoonBoard / limit edge tries."
+        )
+        if jetlag_status.get("phase") == "acute":
+            detail = "Jet-lag cap: keep crisp low volume (2–3×3 @ RIR 2–3, 3.5–4m rest) while fresh."
+        stack.append({
+            "tier": "P1",
+            "role": "Must-Do Anchor",
+            "label": "Finger Strength Retention (>7d Guard)" if urgent_finger else "Fresh Finger Anchor",
+            "detail": detail,
+            "urgent": bool(finger_priority.get("status") == "overdue"),
+            "drill_id": "pickup_block",
+        })
+        stack.append({
+            "tier": "P2",
+            "role": "Primary Climb",
+            "label": f"{stype} · {ps.get('drill_type', '').replace('_', ' ').title()}",
+            "detail": str(ps.get("prescription_summary") or ""),
+            "urgent": False,
+            "drill_id": ps.get("drill_type"),
+        })
+    else:
+        climb_note = str(ps.get("prescription_summary") or "")
+        if jetlag_status.get("phase") == "acute" and stype == "Power Endurance":
+            climb_note = f"Jet-Lag Day {jetlag_status.get('day_index')}/7: Cap pump & swap heavy Double Laps for easy low-pump climbing. ({climb_note})"
+        elif jetlag_status.get("phase") == "realigning" and stype == "Power Endurance":
+            climb_note = f"Jet-Lag Day {jetlag_status.get('day_index')}/7: Trim 1 set & keep full 10–12m rests. ({climb_note})"
+        stack.append({
+            "tier": "P1",
+            "role": "Must-Do Anchor",
+            "label": f"{stype} Primary Quality Target",
+            "detail": climb_note,
+            "urgent": False,
+            "drill_id": ps.get("drill_type"),
+        })
+        stack.append({
+            "tier": "P2",
+            "role": "Technique & Dose Guard",
+            "label": str(ps.get("technique_cue") or "Smooth Pacing & Full Rests"),
+            "detail": str(ps.get("stop_rule") or "Stop early if form drops rather than shortening rests."),
+            "urgent": False,
+            "drill_id": None,
+        })
+
+    stack.append({
+        "tier": "P3",
+        "role": "Conditioning / Mobility",
+        "label": f"{addon['label']} ({addon['duration_min']})",
+        "detail": addon["reason"],
+        "urgent": False,
+        "drill_id": addon["drill_id"],
+    })
+    return stack
+
+
+def compute_training_priorities_and_travel(
+    conn: sqlite3.Connection,
+    ref_date: str | None = None,
+    climbing_sessions: list[dict[str, Any]] | None = None,
+    finger_sessions: list[dict[str, Any]] | None = None,
+    program_sessions: list[dict[str, Any]] | None = None,
+    travel_mode: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ref_iso = (ref_date or date.today().isoformat())[:10]
+    ref_d = date.fromisoformat(ref_iso)
+    t_cfg = travel_mode if travel_mode is not None else get_travel_mode_config(conn)
+
+    c_rows = climbing_sessions if climbing_sessions is not None else [
+        dict(r) for r in conn.execute("SELECT * FROM climbing_sessions ORDER BY date ASC").fetchall()
+    ]
+    f_rows = finger_sessions if finger_sessions is not None else [
+        dict(r) for r in conn.execute("SELECT * FROM finger_sessions ORDER BY date ASC").fetchall()
+    ]
+
+    # 1. Jet-Lag 7-Day Window Detection
+    arrival_candidates: list[tuple[date, str, float]] = []
+    if t_cfg.get("international_arrival_date"):
+        try:
+            ad = date.fromisoformat(str(t_cfg["international_arrival_date"])[:10])
+            if ad <= ref_d:
+                arrival_candidates.append((ad, "travel_mode", float(t_cfg.get("timezone_shift_hours") or 6)))
+        except ValueError:
+            pass
+
+    # Detect >=3h IANA timezone jumps from watch_workouts
+    prev_off: float | None = None
+    prev_tz: str | None = None
+    try:
+        tz_rows = conn.execute(
+            "SELECT date, timezone FROM watch_workouts WHERE timezone IS NOT NULL ORDER BY start_time ASC"
+        ).fetchall()
+        for r in tz_rows:
+            cur_d_str = str(r["date"])[:10]
+            if cur_d_str > ref_iso:
+                continue
+            tz_name = str(r["timezone"])
+            off = _tz_offset_hours(tz_name, cur_d_str)
+            if off is not None and prev_off is not None and tz_name != prev_tz:
+                shift = abs(off - prev_off)
+                if shift >= 3.0:
+                    arrival_candidates.append((date.fromisoformat(cur_d_str), f"watch_tz ({prev_tz}→{tz_name})", shift))
+            if off is not None:
+                prev_off = off
+                prev_tz = tz_name
+    except sqlite3.OperationalError:
+        pass
+
+    # Detect >=3h offset shifts from daily_health.timezone
+    prev_h_off: float | None = None
+    try:
+        h_tz_rows = conn.execute(
+            "SELECT date, timezone FROM daily_health WHERE timezone IS NOT NULL ORDER BY date ASC"
+        ).fetchall()
+        for r in h_tz_rows:
+            cur_d_str = str(r["date"])[:10]
+            if cur_d_str > ref_iso:
+                continue
+            off = _tz_offset_hours(r["timezone"], cur_d_str)
+            if off is not None and prev_h_off is not None:
+                shift = abs(off - prev_h_off)
+                if shift >= 3.0:
+                    arrival_candidates.append((date.fromisoformat(cur_d_str), "watch_sleep_tz", shift))
+            if off is not None:
+                prev_h_off = off
+    except sqlite3.OperationalError:
+        pass
+
+    # Detect explicit travel / jet-lag log notes
+    jetlag_re = re.compile(r"\bjet[- ]?lag\b", re.IGNORECASE)
+    for c in c_rows:
+        cd_str = str(c.get("date") or "")[:10]
+        if not cd_str or cd_str > ref_iso:
+            continue
+        loc = str(c.get("location_style") or "")
+        notes = str(c.get("raw_notes") or "")
+        if loc == "Recovery / Travel" or jetlag_re.search(notes):
+            arrival_candidates.append((date.fromisoformat(cd_str), "travel_log", 6.0))
+
+    jetlag_status: dict[str, Any] = {
+        "active": False,
+        "arrival_date": None,
+        "day_index": None,
+        "days_remaining": 0,
+        "phase": "none",
+        "source": None,
+        "summary": "No active jet-lag recovery window.",
+        "guidance": "Normal circadian readiness rules apply.",
+    }
+    if arrival_candidates:
+        latest_arr, src_label, _shift = max(arrival_candidates, key=lambda x: x[0])
+        elapsed = (ref_d - latest_arr).days
+        if 0 <= elapsed < 7:
+            day_idx = elapsed + 1
+            days_rem = 7 - elapsed
+            phase = "acute" if day_idx <= 3 else "realigning"
+            jetlag_status = {
+                "active": True,
+                "arrival_date": latest_arr.isoformat(),
+                "day_index": day_idx,
+                "days_remaining": days_rem,
+                "phase": phase,
+                "source": src_label,
+                "summary": f"Jet-Lag Recovery Day {day_idx}/7 ({days_rem}d remaining · landed {latest_arr.isoformat()})",
+                "guidance": (
+                    "Days 1–3 (Acute): Avoid deep-pump Double Laps / max 4×4s. Keep P1 crisp low-volume finger pulls (RIR 2–3), easy aerobic movement, and evening static stretching."
+                    if phase == "acute"
+                    else "Days 4–7 (Realigning): Trim Power Endurance volume by 1 set, enforce full 10–12m rests, and avoid back-to-back high-pump days."
+                ),
+            }
+
+    # 2. Finger Strength Detraining Guard (>7 Days)
+    direct_dates = [
+        str(f["date"])[:10]
+        for f in f_rows
+        if f.get("date")
+        and str(f["date"])[:10] <= ref_iso
+        and f.get("protocol_type") != "rest_skip"
+        and (f.get("completed") is None or int(f.get("completed") or 0) != 0)
+    ]
+    sub_events = [
+        (str(c["date"])[:10], str(c.get("drill_type") or "Strength"))
+        for c in c_rows
+        if c.get("date")
+        and str(c["date"])[:10] <= ref_iso
+        and (
+            str(c.get("drill_type") or "") in FINGER_SUBSTITUTE_DRILLS
+            or (
+                str(c.get("session_type") or "") == "Strength"
+                and str(c.get("rope_mode") or "") in ("MoonBoard", "Spray Wall", "Boulder")
+            )
+        )
+    ]
+
+    last_direct_date = max(direct_dates) if direct_dates else None
+    days_since_direct = (ref_d - date.fromisoformat(last_direct_date)).days if last_direct_date else None
+
+    if sub_events:
+        last_sub_date, last_sub_drill = max(sub_events, key=lambda x: x[0])
+        days_since_sub = (ref_d - date.fromisoformat(last_sub_date)).days
+    else:
+        last_sub_date = None
+        last_sub_drill = None
+        days_since_sub = None
+
+    eff_candidates = [d for d in (days_since_direct, days_since_sub) if d is not None]
+    eff_days = min(eff_candidates) if eff_candidates else None
+
+    if eff_days is None:
+        fp_status = "overdue"
+        fp_headline = "No finger or board stimulus logged yet — schedule P1 Finger Pickups."
+        fp_action = "Start with 3×3–4 @ 10mm Half Crimp (RIR 2) while fresh, or a crisp MoonBoard session."
+    elif eff_days > 7:
+        fp_status = "overdue"
+        fp_headline = f"Finger Detraining Alert: {eff_days}d since last finger/board stimulus (>7d limit)."
+        fp_action = "Make 10mm Finger Pickups (or MoonBoard / small-edge limit bouldering substitute) Priority 1 on your next session while fresh."
+    elif eff_days >= 6:
+        fp_status = "due_soon"
+        fp_headline = f"7-day finger retention window closing ({eff_days}d since last stimulus)."
+        fp_action = "Keep your next Finger Pickup block (or MoonBoard substitute) as Priority 1 so strength stays sharp."
+    else:
+        fp_status = "on_track"
+        src_note = (
+            f"direct finger {days_since_direct}d ago"
+            if (days_since_direct is not None and days_since_direct == eff_days)
+            else f"{(last_sub_drill or 'board').replace('_', ' ')} substitute {days_since_sub}d ago"
+        )
+        fp_headline = f"Finger strength stimulus fresh ({eff_days}d ago · {src_note})."
+        fp_action = "Stay on your planned rotation—avoid doubling up heavy finger days."
+
+    finger_priority = {
+        "status": fp_status,
+        "last_direct_date": last_direct_date,
+        "days_since_direct": days_since_direct,
+        "last_substitute_date": last_sub_date,
+        "last_substitute_drill": last_sub_drill,
+        "days_since_substitute": days_since_sub,
+        "effective_days_since": eff_days,
+        "headline": fp_headline,
+        "action": fp_action,
+    }
+
+    # 3. Travel Swaps by Program Session
+    travel_swaps_by_session: dict[str, list[dict[str, Any]]] = {}
+    if program_sessions:
+        for ps in program_sessions:
+            sid = str(ps.get("id") or "")
+            if sid:
+                travel_swaps_by_session[sid] = _recommend_travel_swaps(ps, t_cfg, finger_priority, jetlag_status)
+
+    return {
+        "jetlag_status": jetlag_status,
+        "finger_priority": finger_priority,
+        "travel_mode": t_cfg,
+        "travel_swaps_by_session": travel_swaps_by_session,
+    }
+
 
 def _resolve_goal_target(conn: sqlite3.Connection, ref_d: date) -> dict[str, Any]:
     """Resolve optional upcoming trip/goal target dynamically from local program or schedule tables."""
@@ -497,17 +1177,56 @@ def compute_climbing_with_watch(conn: sqlite3.Connection) -> dict[str, Any]:
             s["watch_duration_min"] = total_watch_min
             if s["duration_min"] is None and total_watch_min > 0:
                 s["duration_min"] = total_watch_min
-            hrs = [w["hr_avg"] for w in matched if w["hr_avg"] is not None]
+
+            reliable_hr_segs = [
+                w
+                for w in matched
+                if w.get("hr_avg") is not None and w.get("hr_quality") not in ("poor", "missing")
+            ]
+            hrs = [w["hr_avg"] for w in reliable_hr_segs]
             s["watch_hr_avg"] = round(sum(hrs) / len(hrs), 1) if hrs else None
             s["watch_hr_drift"] = (
-                round(matched[-1]["hr_avg"] - matched[0]["hr_avg"], 1)
-                if len(matched) >= 2 and matched[-1]["hr_avg"] and matched[0]["hr_avg"]
+                round(reliable_hr_segs[-1]["hr_avg"] - reliable_hr_segs[0]["hr_avg"], 1)
+                if len(reliable_hr_segs) >= 2 and reliable_hr_segs[-1]["hr_avg"] and reliable_hr_segs[0]["hr_avg"]
                 else None
             )
+
+            flagged = [w for w in matched if w.get("hr_quality") in ("partial", "poor", "missing")]
+            if any(w.get("hr_quality") == "missing" for w in flagged) and not reliable_hr_segs:
+                s["watch_hr_quality"] = "missing"
+            elif any(w.get("hr_quality") == "poor" for w in flagged):
+                s["watch_hr_quality"] = "poor"
+            elif any(w.get("hr_quality") == "partial" for w in flagged):
+                s["watch_hr_quality"] = "partial"
+            elif reliable_hr_segs:
+                s["watch_hr_quality"] = "good"
+            else:
+                s["watch_hr_quality"] = "missing"
+
+            if flagged:
+                worst = max(
+                    flagged,
+                    key=lambda w: (
+                        {"missing": 3, "poor": 2, "partial": 1}.get(str(w.get("hr_quality")), 0),
+                        float(w.get("hr_start_delay_min") or 0.0),
+                    ),
+                )
+                wq = worst.get("hr_quality")
+                if wq == "missing":
+                    s["watch_hr_warning"] = f"Watch recorded no HR on {worst.get('duration_min') or '?'}m segment"
+                else:
+                    s["watch_hr_warning"] = (
+                        f"Watch missed {worst.get('hr_start_delay_min') or 0:.1f}m of HR at start "
+                        f"({worst.get('hr_coverage_pct') or 0:.0f}% cov)"
+                    )
+            else:
+                s["watch_hr_warning"] = None
         else:
             s["watch_duration_min"] = None
             s["watch_hr_avg"] = None
             s["watch_hr_drift"] = None
+            s["watch_hr_quality"] = None
+            s["watch_hr_warning"] = None
 
     green_circuit = [
         {
@@ -574,6 +1293,25 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
     upcoming = [ps for ps in prog_sessions if ps["date"] >= ref_date]
     current_week_obj = next((w for w in weeks if w["week_code"] == ref_wk), None)
 
+    priorities = compute_training_priorities_and_travel(
+        conn,
+        ref_date=ref_date,
+        climbing_sessions=actual_climb,
+        finger_sessions=actual_finger,
+        program_sessions=prog_sessions,
+    )
+    next_id = (today_exact[0]["id"] if today_exact else (upcoming[0]["id"] if upcoming else None))
+    for ps in prog_sessions:
+        jl_active = bool(priorities["jetlag_status"]["active"])
+        ps["conditioning_addon"] = _conditioning_addon_for_session(ps, jl_active)
+        ps["priority_stack"] = _build_session_priority_stack(
+            ps,
+            priorities["finger_priority"],
+            priorities["jetlag_status"],
+            is_next_session=(ps["id"] == next_id),
+        )
+        ps["travel_swaps"] = priorities["travel_swaps_by_session"].get(ps["id"], [])
+
     suggestion = {
         "target_date": ref_date,
         "week_code": ref_wk,
@@ -594,6 +1332,10 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
         "today_suggestion": suggestion,
         "revisions": revisions,
         "watch_reminder": compute_watch_sync_reminder(conn),
+        "travel_mode": priorities["travel_mode"],
+        "jetlag_status": priorities["jetlag_status"],
+        "finger_priority": priorities["finger_priority"],
+        "travel_swaps_by_session": priorities["travel_swaps_by_session"],
     }
 
 
@@ -617,7 +1359,7 @@ def compute_weekly_summary_and_plan(conn: sqlite3.Connection) -> dict[str, Any]:
                 "rpe_values": [],
                 "pump_values": [],
                 "feeling_values": [],
-                "pillars": {"Endurance": 0, "Power Endurance": 0, "Strength": 0},
+                "pillars": {"Endurance": 0, "Power Endurance": 0, "Strength": 0, "Conditioning": 0},
                 "is_deload": 0,
             }
         return by_week[wk]
@@ -665,6 +1407,7 @@ def compute_weekly_summary_and_plan(conn: sqlite3.Connection) -> dict[str, Any]:
                 "endurance_count": b["pillars"]["Endurance"],
                 "power_endurance_count": b["pillars"]["Power Endurance"],
                 "strength_count": b["pillars"]["Strength"],
+                "conditioning_count": b["pillars"]["Conditioning"],
                 "is_deload": b["is_deload"],
                 "peak_pickup_kg": max(f["weight_kg"] for f in pickups) if pickups else None,
                 "peak_pickup_pct_bw": max(f["pct_bw"] for f in pickups if f["pct_bw"] is not None) if pickups else None,
@@ -1561,6 +2304,13 @@ def _build_battery_plan_match(
     if inc_finger:
         label += " + Finger"
 
+    if stype == "Conditioning":
+        return {
+            "status": "green",
+            "session_label": label,
+            "advice": "Conditioning, mobility, and antagonist work supports recovery and joint health at any battery level.",
+        }
+
     if stype == "Power Endurance":
         if f < 45 or battery_score < 45:
             return {
@@ -1871,6 +2621,13 @@ def compute_daily_battery(
 
         for c in c_rows:
             stype = str(c.get("session_type") or "Endurance")
+            if stype == "Conditioning":
+                dur_c = _clamp(float(c.get("duration_min") or 20.0), 10.0, 90.0)
+                rpe_c = _clamp(float(c.get("rpe") or 3.0), 1.0, 4.0)
+                srpe_events.append((d_obj, dur_c * rpe_c * 0.35))
+                day_f_drain += 2.0
+                day_n_drain += 1.0
+                continue
             drill = str(c.get("drill_type") or "")
             ending = str(c.get("session_ending") or "")
             dur = _clamp(float(c.get("duration_min") or c.get("arc_minutes") or (45.0 if stype == "Strength" else 65.0)), 15.0, 180.0)
@@ -1900,7 +2657,13 @@ def compute_daily_battery(
             hr_avg = c.get("watch_hr_avg")
             hr_pen = (
                 4.0
-                if (stype == "Endurance" and typical_arc_hr is not None and hr_avg is not None and float(hr_avg) >= typical_arc_hr + 8.0)
+                if (
+                    stype == "Endurance"
+                    and c.get("watch_hr_quality") in (None, "good")
+                    and typical_arc_hr is not None
+                    and hr_avg is not None
+                    and float(hr_avg) >= typical_arc_hr + 8.0
+                )
                 else 0.0
             )
             pe_stack_mult = 1.25 if (is_pe and recent_3d_pe >= 1) else 1.0
@@ -2145,6 +2908,12 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         for r in conn.execute("SELECT * FROM coach_memory WHERE active = 1 ORDER BY id ASC").fetchall()
     ]
     recovery_insights = compute_recovery_insights(health, climbing, finger)
+    priorities = compute_training_priorities_and_travel(
+        conn,
+        climbing_sessions=climbing["sessions"],
+        finger_sessions=finger,
+        program_sessions=program.get("today_suggestion", {}).get("this_week_sessions", []),
+    )
     daily_battery = compute_daily_battery(
         conn,
         health=health,
@@ -2152,6 +2921,20 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         finger=finger,
         today_suggestion=program["today_suggestion"],
     )
+    if priorities["jetlag_status"]["active"]:
+        jl = priorities["jetlag_status"]
+        bt_today = daily_battery["today"]
+        if bt_today["confidence"] != "exact_watch" or (bt_today.get("watch_sys_raw") or 0) >= 72:
+            jl_pen = 8 if jl["phase"] == "acute" else 4
+            bt_today["systemic"] = int(max(15, bt_today["systemic"] - jl_pen))
+            bt_today["score"] = _bottleneck_battery_score(
+                bt_today["systemic"], bt_today["forearm"], bt_today["finger"]
+            )
+            zone, z_lbl, z_col = _battery_zone(bt_today["score"])
+            bt_today["zone"] = zone
+            bt_today["zone_label"] = z_lbl
+            bt_today["zone_color"] = z_col
+        bt_today["plan_match"]["advice"] = f"{jl['summary']}: {jl['guidance']}"
     bat_by_date = daily_battery["by_date"]
     for h_row in health["series"]:
         bp = bat_by_date.get(h_row["date"])
@@ -2189,10 +2972,30 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "Endurance": sum(1 for s in climbing["sessions"] if s.get("session_type") == "Endurance"),
         "Power Endurance": sum(1 for s in climbing["sessions"] if s.get("session_type") == "Power Endurance"),
         "Strength": sum(1 for s in climbing["sessions"] if s.get("session_type") == "Strength"),
+        "Conditioning": sum(1 for s in climbing["sessions"] if s.get("session_type") == "Conditioning"),
     }
 
     watch_reminder = compute_watch_sync_reminder(conn, health)
     alerts: list[dict[str, str]] = []
+
+    if priorities["jetlag_status"]["active"]:
+        jl = priorities["jetlag_status"]
+        alerts.append(
+            {
+                "level": "warning" if jl["phase"] == "acute" else "info",
+                "title": jl["summary"],
+                "detail": jl["guidance"],
+            }
+        )
+    if priorities["finger_priority"]["status"] in ("overdue", "due_soon"):
+        fp = priorities["finger_priority"]
+        alerts.append(
+            {
+                "level": "warning" if fp["status"] == "overdue" else "info",
+                "title": fp["headline"],
+                "detail": fp["action"],
+            }
+        )
 
     cur_wk = weekly["current_week_code"]
     cur_plan = next((p for p in weekly["plan_vs_actual"] if p["week_code"] == cur_wk), None)
@@ -2231,6 +3034,9 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         },
         "alerts": alerts,
         "watch_reminder": watch_reminder,
+        "travel_mode": priorities["travel_mode"],
+        "jetlag_status": priorities["jetlag_status"],
+        "finger_priority": priorities["finger_priority"],
         "health": health,
         "recovery_insights": recovery_insights,
         "daily_battery": {

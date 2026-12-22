@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
@@ -11,6 +12,9 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections.abc import AsyncIterator
 from datetime import date, timedelta
 from pathlib import Path
@@ -20,9 +24,12 @@ from app.analytics import (
     compute_climbing_with_watch,
     compute_daily_battery,
     compute_health_readiness_series,
+    compute_training_priorities_and_travel,
     compute_weekly_summary_and_plan,
     enrich_finger_sessions,
+    get_climbing_holiday_config,
     get_program_payload,
+    save_climbing_holiday_config,
 )
 from app.db import (
     db_session,
@@ -40,30 +47,16 @@ _QUOTA_CACHE: dict[str, Any] = {"ts": 0.0, "lines": []}
 MODEL_OPTIONS: dict[str, dict[str, Any]] = {
     "carbon_high": {
         "id": "carbon_high",
-        "label": "Gemini 4 Carbon (High)",
+        "label": "Gemini 4 Carbon",
         "description": "Deepest coaching reasoning & multi-week periodization (~2–3.5 min).",
         "cli_model": "gemini-4-carbon-high",
         "effort": "high",
     },
-    "carbon_medium": {
-        "id": "carbon_medium",
-        "label": "Gemini 4 Carbon (Medium)",
-        "description": "Balanced deep reasoning with faster turnaround (~30–60s).",
-        "cli_model": "gemini-4-carbon-medium",
-        "effort": "medium",
-    },
     "neon": {
         "id": "neon",
-        "label": "Neon",
-        "description": "Fast, balanced Gemini 4 model for quick debriefs & Q&A (~15–35s).",
+        "label": "Gemini 4 Neon",
+        "description": "Fast, sharp Gemini 4 model for quick debriefs & plan updates (~15–35s).",
         "cli_model": "gemini-4-neon-high",
-        "effort": "high",
-    },
-    "opus": {
-        "id": "opus",
-        "label": "Opus",
-        "description": "Partner Claude Opus model from your subscription for a second opinion.",
-        "cli_model": "claude-opus-5-5-high",
         "effort": "high",
     },
 }
@@ -269,11 +262,37 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         )
         lines.append(f"- Recent 1-Tap Morning Check-Ins: {ck_str}")
 
+    priorities = compute_training_priorities_and_travel(
+        conn,
+        climbing_sessions=climbing["sessions"],
+        finger_sessions=finger,
+        program_sessions=program.get("today_suggestion", {}).get("this_week_sessions", []),
+    )
+    jl = priorities["jetlag_status"]
+    fp = priorities["finger_priority"]
+    tm = priorities["travel_mode"]
+    lines.append("\n## TRAVEL, JET-LAG & FINGER DETRAINING PRIORITY STATUS")
+    lines.append(f"- Jet-Lag 7-Day Window: **{jl['summary']}** — {jl['guidance']}")
+    lines.append(
+        f"- Finger Strength Retention (>7d Guard): **{fp['headline']}** "
+        f"(direct={fp['days_since_direct']}d, substitute={fp['days_since_substitute']}d) — {fp['action']}"
+    )
+    if tm.get("enabled"):
+        eq = tm.get("equipment") or {}
+        avail = [k.replace("_", " ") for k, v in eq.items() if v]
+        missing = [k.replace("_", " ") for k, v in eq.items() if not v]
+        lines.append(
+            f"- Traveling Mode: **ON** (dest={tm.get('destination') or 'unspecified'}, "
+            f"available={', '.join(avail) or 'none'}, unavailable={', '.join(missing) or 'none'})"
+        )
+    else:
+        lines.append("- Traveling Mode: OFF (standard home gym setup assumed)")
+
     lines.append("\n## 1. ATHLETE BOUNDARIES, 6-PATHWAY PRINCIPLES & MEMORY")
     for m in memories:
         lines.append(f"- [{m['category']}] {m['content']}")
 
-    lines.append("\n## 2. DYNAMIC PROGRAM (RECENT & UPCOMING WEEKS)")
+    lines.append("\n## 2. TRAINING PLAN (INTENDED TARGETS ONLY — MAY NOT HAVE BEEN FOLLOWED)")
     cur_wk = weekly["current_week_code"]
     recent_and_upcoming = [pw for pw in program["weeks"] if pw["week_code"] >= cur_wk]
     prior_weeks = [pw for pw in program["weeks"] if pw["week_code"] < cur_wk][-(1 if compact else 2) :]
@@ -284,29 +303,24 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         deload_tag = " [DE-LOAD]" if pw["is_deload"] else ""
         lines.append(f"\n### {pw['week_code']} ({pw['date_range']} · {pw['phase_label']}){deload_tag}{marker}")
         for ps in pw.get("sessions", []):
-            f_str = f" + Finger: {ps['finger_prescription']}" if ps["include_finger"] and ps["finger_prescription"] else ""
+            f_str = f" + Planned Finger: {ps['finger_prescription']}" if ps["include_finger"] and ps["finger_prescription"] else ""
             lines.append(
-                f"- [id={ps['id']}] {ps['weekday']} ({ps['date']}, iso_day={ps['iso_weekday']}) [{ps['status']}]: "
+                f"- [id={ps['id']}] {ps['weekday']} ({ps['date']}, iso_day={ps['iso_weekday']}) [plan_status={ps['status']} — verify in Actual Logs below]: "
                 f"{ps['session_type']} → {ps['drill_type']} ({ps['rope_mode'] or 'General'}) | {ps['prescription_summary']}{f_str}"
             )
-        for ac in pw.get("actual_climbing", []):
-            slp = f" SleepOK={'OK' if ac.get('sleep_ok') == 1 else ('NOK' if ac.get('sleep_ok') == 0 else '?')}"
-            ws = f" WatchSleep={ac['watch_sleep_score']}/100" if ac.get("watch_sleep_score") else ""
-            whrv = f" HRV={ac['watch_hrv_ms']}ms" if ac.get("watch_hrv_ms") else ""
-            note_limit = 160 if compact else 280
-            lines.append(
-                f"  * Logged Climb ({ac['date']} {ac['weekday']}): {ac.get('session_type')}/{ac.get('drill_type')} ({ac.get('rope_mode')}) | "
-                f"FeelStrong={ac.get('feeling_strong')}/5{slp}{ws}{whrv} RPE={ac['rpe']} Pump={ac['peak_pump']} | Notes: {ac['raw_notes'][:note_limit]}"
-            )
-        for af in pw.get("actual_finger", []):
-            ws = f" WatchSleep={af['watch_sleep_score']}/100" if af.get("watch_sleep_score") else ""
-            whrv = f" HRV={af['watch_hrv_ms']}ms" if af.get("watch_hrv_ms") else ""
-            lines.append(
-                f"  * Logged Finger ({af['date']}): {af['protocol_type']} {af['edge_mm']}mm @ {af['weight_kg']}kg ({af['pct_bw']}% BW) | FeelStrong={af.get('feeling_strong')}/5{ws}{whrv}"
-            )
 
-    finger_slice = finger[-10:] if compact else finger[-20:]
-    lines.append(f"\n## 3. FINGER STRENGTH PROGRESSION (LAST {len(finger_slice)} SESSIONS)")
+    actual_finger = [f for f in finger if f.get("protocol_type") != "rest_skip"]
+    finger_slice = actual_finger[-10:] if compact else actual_finger[-20:]
+    lines.append(f"\n## 3. ACTUAL LOGGED FINGER SESSIONS (SOURCE OF TRUTH — ONLY THESE HAPPENED; LAST {len(finger_slice)})")
+    if actual_finger:
+        last_f = actual_finger[-1]
+        days_since_f = (date.today() - date.fromisoformat(last_f["date"])).days
+        lines.append(
+            f"- Last actual logged finger session: **{last_f['date']}** ({last_f['week_code']}, {days_since_f} days ago). "
+            "Any date without a row below had NO finger training."
+        )
+    else:
+        lines.append("- No actual finger sessions logged yet.")
     for f in finger_slice:
         load_str = (
             f"{f['weight_kg']}kg ({f['pct_bw']}% BW, eff={f['effective_load_kg']}kg)"
@@ -324,12 +338,25 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         )
 
     climb_slice = climbing["sessions"][-8:] if compact else climbing["sessions"][-15:]
-    lines.append(f"\n## 4. RECENT CLIMBING & WATCH TELEMETRY (LAST {len(climb_slice)} SESSIONS)")
+    lines.append(f"\n## 4. ACTUAL LOGGED CLIMBING SESSIONS (SOURCE OF TRUTH — ONLY THESE HAPPENED; LAST {len(climb_slice)})")
     note_max = 180 if compact else 340
     for c in climb_slice:
         watch_info = ""
         if c["watch_segments"]:
-            segs = ", ".join(f"{w['duration_min']}m avgHR={w['hr_avg']}" for w in c["watch_segments"])
+            seg_parts = []
+            for w in c["watch_segments"]:
+                q = w.get("hr_quality")
+                cov = w.get("hr_coverage_pct")
+                delay = w.get("hr_start_delay_min")
+                q_tag = ""
+                if q == "missing":
+                    q_tag = " [HR_QUALITY=missing]"
+                elif q == "poor":
+                    q_tag = f" [HR_QUALITY=poor: +{delay or 0:.1f}m start delay, {cov or 0:.0f}% cov — unreliable]"
+                elif q == "partial":
+                    q_tag = f" [HR_QUALITY=partial: +{delay or 0:.1f}m start delay, {cov or 0:.0f}% cov]"
+                seg_parts.append(f"{w['duration_min']}m avgHR={w['hr_avg']}{q_tag}")
+            segs = ", ".join(seg_parts)
             drift = f" drift={c['watch_hr_drift']:+.1f}bpm" if c["watch_hr_drift"] is not None else ""
             watch_info = f" | Watch=[{segs}{drift}]"
         gc = f" | CircuitBenchmarkMaxHold=#{c['green_circuit_max_hold']}" if c["green_circuit_max_hold"] else ""
@@ -402,7 +429,13 @@ def _build_coach_prompt(mode: str, question: str, context_pack: str) -> str:
     return (
         "You are an elite sport climbing & finger-strength coach.\n"
         "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads. "
-        "All verified athlete logs, Feeling Strong (1–5) ratings, Apple Watch SE 2 telemetry, dynamic training program, and 6-Pathway evidence rules are inline below.\n"
+        "All verified athlete logs, Feeling Strong (1–5) ratings, Apple Watch SE 2 telemetry, training plan, and 6-Pathway evidence rules are inline below.\n"
+        "CRITICAL RULE — PLAN vs. ACTUAL LOGGING (SOURCE OF TRUTH): The 'TRAINING PLAN' section only shows what was PLANNED. "
+        "The athlete may skip, modify, or replace any planned session. NEVER claim or assume the athlete did finger pickups, ARC, or any workout just because it appears in the Training Plan. "
+        "ONLY sessions listed under 'ACTUAL LOGGED FINGER SESSIONS' and 'ACTUAL LOGGED CLIMBING SESSIONS' actually happened. "
+        "If no row exists in 'ACTUAL LOGGED FINGER SESSIONS' for a date, the athlete did NOT perform finger training on that date.\n"
+        "WATCH HR QUALITY RULE: If a Watch workout segment is marked HR_QUALITY=poor or missing (delayed HR sensor lock at start of workout), "
+        "do NOT treat its HR average or drift as valid physiological data — explicitly note the missing start heartbeats instead.\n"
         "Use clear, simple English (avoid technical jargon). Do not give clinical injury diagnoses or weight-loss prescriptions.\n"
         "Be specific, quantitative (cite exact dates, wk codes, %BW, Feeling Strong, Sleep Score, Pump, RPE, HR drift), and actionable.\n\n"
         f"## ATHLETE REQUEST ({mode})\n{question}\n\n"
@@ -507,6 +540,8 @@ def _canonicalize_session_type_and_drill(
             canonical_type = "Power Endurance"
         elif "strength" in stype_key or "boulder" in stype_key:
             canonical_type = "Strength"
+        elif any(k in stype_key for k in ("condition", "mobil", "yoga", "stretch", "antagon", "prehab")):
+            canonical_type = "Conditioning"
         else:
             canonical_type = "Endurance"
 
@@ -775,7 +810,7 @@ def _build_adaptation_prompt(
         "IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads.\n"
         f"{task_instruction}"
         "Keep insights_markdown to 3–5 concise bullet points, and keep each prescription_summary and stop_rule to 1–2 short, clear sentences.\n"
-        "Valid session_type values: 'Endurance', 'Power Endurance', 'Strength'.\n"
+        "Valid session_type values: 'Endurance', 'Power Endurance', 'Strength', 'Conditioning'.\n"
         f"Valid drill_type IDs by session_type: {json.dumps(valid_drills)}.\n\n"
         f"{note_line}"
         f"{report_header}"
@@ -815,15 +850,15 @@ def _build_adaptation_prompt(
     )
 
 
-def _format_cli_error(model_label: str, cli_model: str, raw_detail: str, rc: int) -> str:
+def _format_cli_error(model_label: str, _cli_model: str, raw_detail: str, rc: int) -> str:
     detail = raw_detail.strip() or f"agy exited with code {rc}"
     low = detail.lower()
     if "quota" in low or "exhausted" in low or "limit" in low:
         return (
-            f"{model_label} ({cli_model}) quota appears exhausted or rate-limited: {detail[:300]} "
-            "Try switching to Neon or Gemini 4 Carbon (Medium)."
+            f"{model_label} quota appears exhausted or rate-limited: {detail[:300]} "
+            "Try switching to Gemini 4 Neon."
         )
-    return f"AI Coach run failed ({model_label} / {cli_model}): {detail[:450]}"
+    return f"AI Coach run failed ({model_label}): {detail[:450]}"
 
 
 async def _stream_agy_prompt(
@@ -847,7 +882,7 @@ async def _stream_agy_prompt(
     yield {
         "type": "stage",
         "stage": "launching",
-        "message": f"Starting {model_label} ({cli_model})...",
+        "message": f"Starting {model_label}...",
         "elapsed_sec": 0.1,
     }
 
@@ -872,8 +907,8 @@ async def _stream_agy_prompt(
             elapsed = round(time.monotonic() - t0, 1)
             if elapsed > timeout:
                 raise RuntimeError(
-                    f"{model_label} ({cli_model}) exceeded {int(timeout)}s limit. "
-                    "Try Gemini 4 Carbon (Medium) or Neon for faster turnaround."
+                    f"{model_label} exceeded {int(timeout)}s limit. "
+                    "Try Gemini 4 Neon for faster turnaround."
                 )
 
             try:
@@ -882,8 +917,8 @@ async def _stream_agy_prompt(
                 elapsed = round(time.monotonic() - t0, 1)
                 if elapsed > timeout:
                     raise RuntimeError(
-                        f"{model_label} ({cli_model}) exceeded {int(timeout)}s limit. "
-                        "Try Gemini 4 Carbon (Medium) or Neon for faster turnaround."
+                        f"{model_label} exceeded {int(timeout)}s limit. "
+                        "Try Gemini 4 Neon for faster turnaround."
                     )
                 yield {
                     "type": "heartbeat",
@@ -1272,7 +1307,7 @@ async def propose_program_adaptation(
     data = _parse_adaptation_json(stdout)
     normalized_weeks = _normalize_proposed_weeks(conn, data.get("proposed_weeks", []))
     return {
-        "model_used": f"{model_cfg['label']} ({cli_model})",
+        "model_used": model_cfg["label"],
         "used_llm": True,
         "source_conversation_id": source_report.get("id") if source_report else None,
         "insights_markdown": data.get("insights_markdown", ""),
@@ -1344,7 +1379,7 @@ async def stream_program_adaptation_sse(
         yield _sse({
             "type": "done",
             "payload": {
-                "model_used": f"{model_cfg['label']} ({cli_model})",
+                "model_used": model_cfg["label"],
                 "used_llm": True,
                 "source_conversation_id": source_report.get("id") if source_report else None,
                 "insights_markdown": data.get("insights_markdown", ""),
@@ -1443,3 +1478,306 @@ def undo_last_program_revision(conn: sqlite3.Connection) -> dict[str, Any]:
     upsert_program_sessions(conn, snap.get("sessions", []))
     conn.execute("DELETE FROM program_revisions WHERE id = ?", (rev["id"],))
     return {"restored": True, "restored_from": rev["created_at"], "summary": rev["summary"]}
+
+
+def parse_thecrag_url_metadata(url: str, fetch_live: bool = True) -> dict[str, Any]:
+    """Extract safe crag metadata from a theCrag URL slug and optional single polite HTTPS GET."""
+    raw = (url or "").strip()
+    if not raw:
+        return {"valid_url": False, "url": "", "country": "", "area": "", "breadcrumb": "", "fetched_live": False}
+
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return {"valid_url": False, "url": raw, "country": "", "area": "", "breadcrumb": "", "fetched_live": False}
+
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or host not in ("www.thecrag.com", "thecrag.com"):
+        return {"valid_url": False, "url": raw, "country": "", "area": "", "breadcrumb": "", "fetched_live": False}
+
+    parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+    if "climbing" in parts:
+        c_idx = parts.index("climbing")
+        geo = parts[c_idx + 1 :]
+    else:
+        geo = parts[1:] if (parts and len(parts[0]) == 2) else parts
+
+    # Drop generic leaf tokens like "routes", "areas", "area", numeric IDs
+    cleaned = [
+        re.sub(r"[-_]+", " ", g).strip().title()
+        for g in geo
+        if g.lower() not in ("routes", "areas", "area", "map", "beta", "logbook", "topos")
+        and not re.match(r"^\d+$", g)
+    ]
+    country = cleaned[0] if len(cleaned) >= 1 else ""
+    area = cleaned[-1] if len(cleaned) >= 2 else (cleaned[0] if cleaned else "")
+    breadcrumb = " > ".join(cleaned[:4])
+
+    meta: dict[str, Any] = {
+        "valid_url": True,
+        "url": raw,
+        "country": country,
+        "area": area,
+        "breadcrumb": breadcrumb,
+        "page_title": "",
+        "meta_description": "",
+        "fetched_live": False,
+    }
+    if not fetch_live:
+        return meta
+
+    try:
+        req = urllib.request.Request(
+            raw,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; TrainingTracker/1.0)"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            if resp.status == 200:
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ctype:
+                    body = resp.read(65536).decode("utf-8", errors="replace")
+                    t_m = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+                    if t_m:
+                        meta["page_title"] = html.unescape(re.sub(r"\s+", " ", t_m.group(1))).strip()[:180]
+                    d_m = re.search(
+                        r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+                        body,
+                        re.IGNORECASE,
+                    )
+                    if d_m:
+                        meta["meta_description"] = html.unescape(re.sub(r"\s+", " ", d_m.group(1))).strip()[:400]
+                    meta["fetched_live"] = bool(meta["page_title"] or meta["meta_description"])
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
+        pass
+
+    return meta
+
+
+def build_climbing_holiday_prompt(
+    conn: sqlite3.Connection,
+    holiday_cfg: dict[str, Any],
+    crag_meta: dict[str, Any],
+) -> str:
+    context_pack = build_coach_context_pack(conn, compact=True)
+    styles = ", ".join(holiday_cfg.get("route_styles") or []) or "Mixed sport climbing"
+    focus_map = {
+        "onsight_volume": "Onsight & Volume (maximize clean pitches and adventure mileage)",
+        "balanced": "Balanced (mix of onsight days and redpoint project attempts)",
+        "redpoint_project": "Redpoint Project Focus (peak burns, full rests, dialing crux links)",
+    }
+    clim_map = {
+        "hot_humid": "Hot & Humid (manage chalk, skin sweat, early/shade sessions, hydration)",
+        "mild": "Mild / Ideal Conditions",
+        "cool_crisp": "Cool / Crisp Friction (prioritize thorough warmup & finger priming)",
+    }
+    crag_summary = crag_meta.get("breadcrumb") or holiday_cfg.get("location") or "Destination Crag"
+    extra_meta = ""
+    if crag_meta.get("page_title"):
+        extra_meta += f"\n- Crag Page Title: {crag_meta['page_title']}"
+    if crag_meta.get("meta_description"):
+        extra_meta += f"\n- Crag Summary Snippet: {crag_meta['meta_description']}"
+
+    return f"""You are an expert sport-climbing coach building a practical, personalized **Climbing Holiday Strategy**.
+IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads. Respond directly in Markdown.
+Write in clear, plain English with clean Markdown headings, bullets, and tables. Be honest about the athlete's real current readiness and finger strength—never fabricate past workouts.
+
+## TRIP DETAILS
+- Location / Crag Area: **{holiday_cfg.get('location') or crag_summary}** ({crag_summary})
+- theCrag URL: {holiday_cfg.get('thecrag_url') or 'Not provided'}{extra_meta}
+- Dates: `{holiday_cfg.get('start_date') or 'TBD'}` to `{holiday_cfg.get('end_date') or 'TBD'}`
+- Effective Climbing Days: **{holiday_cfg.get('effective_climbing_days', 5)} days**
+- Long-Haul Flight / Jet-Lag on Arrival: **{'YES — allow 7-day jet-lag recovery pacing on early days' if holiday_cfg.get('jetlag_on_arrival') else 'NO — local / short travel'}**
+- Target Onsight / Volume Grades: **{holiday_cfg.get('target_onsight_grade') or 'TBD'}**
+- Target Redpoint Grades: **{holiday_cfg.get('target_redpoint_grade') or 'TBD'}**
+- Route Styles: {styles}
+- Trip Focus: {focus_map.get(holiday_cfg.get('trip_focus', 'balanced'), 'Balanced')}
+- Climate & Conditions: {clim_map.get(holiday_cfg.get('climate_conditions', 'mild'), 'Mild')}
+- 10mm Portable Finger Block Packed: **{'Yes' if holiday_cfg.get('has_portable_block') else 'No'}**
+- Athlete Notes / Specific Routes: {holiday_cfg.get('extra_notes') or 'None'}
+
+## ATHLETE LIVE DATA
+{context_pack}
+
+## REQUIRED OUTPUT STRUCTURE (5 Sections)
+1. **Crag Demands vs. Current Readiness & Finger %BW** — compare rock/route style demands against the athlete's recent Endurance, Power Endurance, Strength, Battery, and 10mm pickup %BW.
+2. **Day-by-Day On/Off Climbing Rhythm** — a concrete table for all **{holiday_cfg.get('effective_climbing_days', 5)} effective climbing days** (plus strategic rest days), pacing jet-lag Days 1–3 conservatively if applicable, protecting skin, and grouping onsight vs. redpoint days.
+3. **Daily Crag Warm-Up & Finger Priming** — exact warmup progression (using the portable 10mm block at RIR 3–4 if packed, or progressive easy pitches + dynamic hip/thoracic mobility).
+4. **Target Route Tactics (Onsight vs. Redpoint, Rests, Shade/Heat & Attempt Caps)** — concrete advice on pacing, rest times (15–30 min on redpoint tries), shakeouts, clipping, and stopping before skin/pump collapse.
+5. **Finger Strength Retention & Active Rest-Day Conditioning** — exact rest-day yoga/hip/thoracic mobility, forearm extensor antagonists, evening static stretching, and when to add a tiny neural finger primer so fingers stay sharp across the trip."""
+
+
+def _build_holiday_fallback_markdown(holiday_cfg: dict[str, Any], crag_meta: dict[str, Any]) -> str:
+    loc = holiday_cfg.get("location") or crag_meta.get("breadcrumb") or "Climbing Trip"
+    days = int(holiday_cfg.get("effective_climbing_days") or 5)
+    jl = bool(holiday_cfg.get("jetlag_on_arrival"))
+    os_g = holiday_cfg.get("target_onsight_grade") or "6a+–6b+"
+    rp_g = holiday_cfg.get("target_redpoint_grade") or "6c–7a+"
+    rows = []
+    for d in range(1, days + 1):
+        if jl and d == 1:
+            rows.append(f"| Day {d} | Arrival / Acclimation | 3–4 easy routes ({os_g}) below pump 4/10; focus on movement & feet |")
+        elif d % 3 == 0 and d < days:
+            rows.append(f"| Day {d} | Half-Day / Active Recovery | Easy volume or rest + 20m hip/thoracic yoga & forearm extensors |")
+        elif holiday_cfg.get("trip_focus") == "redpoint_project" and d >= 2:
+            rows.append(f"| Day {d} | Redpoint Projecting | Warmup + 2–3 committed tries ({rp_g}) with 20–30m full rests |")
+        else:
+            rows.append(f"| Day {d} | {'Balanced Crag Day' if d % 2 == 0 else 'Onsight / Flow Day'} | 4–5 pitches around {os_g}" + (f" + 1–2 burns on {rp_g}" if d % 2 == 0 else "") + " |")
+    table = "\n".join(rows)
+    return (
+        f"## Climbing Holiday Strategy: {loc}\n\n"
+        f"> *Offline preview — sign in to Antigravity CLI (`agy`) for full AI Coach personalization.*\n\n"
+        f"### 1. Day-by-Day On/Off Rhythm ({days} Climbing Days)\n\n"
+        f"| Day | Focus | Target Plan |\n| :--- | :--- | :--- |\n{table}\n\n"
+        f"### 2. Daily Warm-Up & Finger Priming\n"
+        f"- 10 min dynamic hip/thoracic mobility (Cossack squats, 90/90 switches, open-book rotations).\n"
+        f"- {'Portable 10mm block: 2×3 easy progressive pulls (RIR 3–4) before leaving the ground.' if holiday_cfg.get('has_portable_block') else '2 easy pitches focusing on quiet feet and slow breathing.'}\n\n"
+        f"### 3. Rest-Day Conditioning\n"
+        f"- 15–20 min evening static stretching (forearms, lats, hips) + 3×15 eccentric reverse wrist curls.\n"
+    )
+
+
+async def run_climbing_holiday_analysis(
+    conn: sqlite3.Connection,
+    model_key: str,
+    holiday_payload: dict[str, Any],
+    allow_fallback: bool = False,
+) -> dict[str, Any]:
+    if model_key not in MODEL_OPTIONS:
+        model_key = "carbon_high"
+    saved_cfg = save_climbing_holiday_config(conn, holiday_payload)
+    crag_meta = parse_thecrag_url_metadata(saved_cfg.get("thecrag_url", ""), fetch_live=True)
+    status = await get_agy_status(conn)
+    model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS[model_key])
+    cli_model = model_cfg["cli_model"]
+    prompt = build_climbing_holiday_prompt(conn, saved_cfg, crag_meta)
+
+    t0 = time.monotonic()
+    if not status["agy_found"] or not status["authenticated"]:
+        if allow_fallback:
+            response_text = _build_holiday_fallback_markdown(saved_cfg, crag_meta)
+        else:
+            raise RuntimeError(status["message"])
+    else:
+        rc, stdout, stderr = await _run_cmd(
+            [
+                status["agy_path"],
+                "-p",
+                prompt,
+                "--model",
+                cli_model,
+                "--output-format",
+                "json",
+                "--disable-slash-commands",
+            ],
+            timeout=DEFAULT_CLI_TIMEOUT_SEC,
+        )
+        if rc != 0:
+            raise RuntimeError(_format_cli_error(model_cfg["label"], cli_model, stderr or stdout, rc))
+        response_text = _extract_cli_json_response(stdout)
+
+    elapsed = round(time.monotonic() - t0, 2)
+    now = utc_now_iso()
+    question_label = f"Climbing Holiday Strategy: {saved_cfg.get('location') or crag_meta.get('breadcrumb') or 'Crag Trip'}"
+    cur = conn.execute(
+        """
+        INSERT INTO coach_conversations
+          (created_at, model_requested, model_resolved, mode, prompt_question, context_snapshot, response_markdown, duration_sec)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (now, model_cfg["label"], cli_model, "climbing_holiday", question_label, json.dumps(saved_cfg), response_text, elapsed),
+    )
+    conv_id = int(cur.lastrowid)
+    save_climbing_holiday_config(conn, {"last_conversation_id": conv_id})
+    return {
+        "id": conv_id,
+        "created_at": now,
+        "model_requested": model_cfg["label"],
+        "model_resolved": cli_model,
+        "mode": "climbing_holiday",
+        "prompt_question": question_label,
+        "response_markdown": response_text,
+        "duration_sec": elapsed,
+        "crag_preview": crag_meta,
+    }
+
+
+async def stream_climbing_holiday_sse(
+    db_path: Path,
+    model_key: str,
+    holiday_payload: dict[str, Any],
+) -> AsyncIterator[str]:
+    """Stream Climbing Holiday AI analysis progress and tokens over Server-Sent Events."""
+    if model_key not in MODEL_OPTIONS:
+        model_key = "carbon_high"
+    try:
+        with db_session(db_path) as conn:
+            saved_cfg = save_climbing_holiday_config(conn, holiday_payload)
+            status = await get_agy_status(conn)
+            model_cfg = next((m for m in status["models"] if m["id"] == model_key), MODEL_OPTIONS[model_key])
+            cli_model = model_cfg["cli_model"]
+
+        yield _sse({
+            "type": "stage",
+            "stage": "preparing",
+            "message": "Reading theCrag area metadata and your current climbing readiness...",
+            "elapsed_sec": 0.1,
+        })
+        crag_meta = await asyncio.to_thread(
+            parse_thecrag_url_metadata, saved_cfg.get("thecrag_url", ""), True
+        )
+        with db_session(db_path) as conn:
+            prompt = build_climbing_holiday_prompt(conn, saved_cfg, crag_meta)
+
+        if not status["agy_found"] or not status["authenticated"]:
+            raise RuntimeError(status["message"])
+
+        final_item: dict[str, Any] | None = None
+        async for ev in _stream_agy_prompt(status["agy_path"], cli_model, model_cfg["label"], prompt):
+            if ev["type"] == "_final":
+                final_item = ev
+            else:
+                yield _sse(ev)
+
+        if not final_item:
+            raise RuntimeError("Holiday analysis ended unexpectedly without a final report.")
+
+        now = utc_now_iso()
+        question_label = f"Climbing Holiday Strategy: {saved_cfg.get('location') or crag_meta.get('breadcrumb') or 'Crag Trip'}"
+        with db_session(db_path) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO coach_conversations
+                  (created_at, model_requested, model_resolved, mode, prompt_question, context_snapshot, response_markdown, duration_sec)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    model_cfg["label"],
+                    cli_model,
+                    "climbing_holiday",
+                    question_label,
+                    json.dumps(saved_cfg),
+                    final_item["text"],
+                    final_item["elapsed_sec"],
+                ),
+            )
+            conv_id = int(cur.lastrowid)
+            save_climbing_holiday_config(conn, {"last_conversation_id": conv_id})
+
+        yield _sse({
+            "type": "done",
+            "payload": {
+                "id": conv_id,
+                "created_at": now,
+                "model_requested": model_cfg["label"],
+                "model_resolved": cli_model,
+                "mode": "climbing_holiday",
+                "prompt_question": question_label,
+                "response_markdown": final_item["text"],
+                "duration_sec": final_item["elapsed_sec"],
+                "crag_preview": crag_meta,
+            },
+        })
+    except Exception as exc:
+        yield _sse({"type": "error", "message": str(exc)})

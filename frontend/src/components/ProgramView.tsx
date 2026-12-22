@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRightLeft,
   BookOpen,
   Calendar,
   CheckCircle2,
@@ -8,11 +9,13 @@ import {
   Edit3,
   Loader2,
   Moon,
+  Plane,
   PlayCircle,
   RotateCcw,
   Save,
   Sparkles,
   Square,
+  Sun,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -23,6 +26,11 @@ import {
   saveOfflineProgram,
   WHITE_PAPER_PRINCIPLES,
 } from '../lib/methodCatalog';
+import {
+  DEFAULT_TRAVEL_MODE,
+  saveTravelModeConfig,
+  TRAVEL_EQUIPMENT_LABELS,
+} from '../lib/travelPriorityEngine';
 import type {
   AdaptPreview,
   CoachConversation,
@@ -32,8 +40,12 @@ import type {
   ProgramWeek,
   SessionPillar,
   StreamProgressState,
+  TravelEquipment,
+  TravelModeConfig,
+  TravelSwapOption,
 } from '../types';
 import { AdaptationPreviewCard } from './AdaptationPreviewCard';
+import { ClimbingHolidayPanel } from './ClimbingHolidayPanel';
 import { stripMarkdownPreview } from './MarkdownContent';
 
 interface ProgramViewProps {
@@ -57,6 +69,8 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
   const [error, setError] = useState<string | null>(null);
   const [showPrinciples, setShowPrinciples] = useState(false);
   const [showAdaptPanel, setShowAdaptPanel] = useState(false);
+  const [programSubtab, setProgramSubtab] = useState<'weekly' | 'travel' | 'holiday'>('weekly');
+  const [savingTravel, setSavingTravel] = useState(false);
   const [weekFilter, setWeekFilter] = useState<'upcoming' | 'past' | 'all'>('upcoming');
   const abortRef = useRef<AbortController | null>(null);
   const currentWeekRef = useRef<HTMLDivElement | null>(null);
@@ -75,6 +89,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
       setCoachStatus(st);
       setCoachReports(hist.conversations);
       saveOfflineProgram(prog.weeks);
+      if (prog.travel_mode) saveTravelModeConfig(prog.travel_mode);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -246,7 +261,50 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
       weeks: program.weeks,
       daily_health: dailyHealth,
       daily_checkins: dailyCheckins,
+      travel_mode: program.travel_mode || DEFAULT_TRAVEL_MODE,
     };
+  };
+
+  const handleSaveTravelMode = async (nextCfg: TravelModeConfig) => {
+    setSavingTravel(true);
+    setError(null);
+    try {
+      const res = await api.updateTravelMode(nextCfg);
+      saveTravelModeConfig(res.travel_mode);
+      setMessage(res.travel_mode.enabled ? 'Traveling Mode updated & synced to iPhone bundle.' : 'Returned to home gym setup.');
+      await loadProgram();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingTravel(false);
+    }
+  };
+
+  const handleApplyTravelSwapToPlan = async (ps: ProgramSession, sw: TravelSwapOption) => {
+    try {
+      await api.updateProgramSession(ps.id, {
+        session_type: sw.session_type,
+        drill_type: sw.drill_type,
+        rope_mode: sw.rope_mode,
+        prescription_summary: sw.dose_summary,
+        status: 'modified',
+      });
+      setMessage(`Swapped ${ps.weekday} to ${sw.label}.`);
+      await loadProgram();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleLogTravelSwap = (ps: ProgramSession, sw: TravelSwapOption) => {
+    onLogSession({
+      ...ps,
+      session_type: sw.session_type,
+      drill_type: sw.drill_type,
+      rope_mode: sw.rope_mode,
+      prescription_summary: sw.dose_summary,
+      status: 'modified',
+    });
   };
 
   const handleExportProgramToPhone = async () => {
@@ -415,6 +473,8 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
                           ? 'bg-emerald-500/15 text-emerald-300'
                           : ps.session_type === 'Power Endurance'
                           ? 'bg-amber-500/15 text-amber-300'
+                          : ps.session_type === 'Conditioning'
+                          ? 'bg-teal-500/15 text-teal-300'
                           : 'bg-violet-500/15 text-violet-300'
                       }`}
                     >
@@ -438,6 +498,30 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
                       + {ps.finger_prescription}
                     </div>
                   ) : null}
+                  {ps.priority_stack && ps.priority_stack.length > 0 && (
+                    <div className="mt-2 space-y-1 border-t border-slate-800/70 pt-2">
+                      {ps.priority_stack.map((pItem) => (
+                        <div key={`${ps.id}-${pItem.tier}`} className="flex items-start gap-1.5 text-[10px]">
+                          <span
+                            className={`shrink-0 rounded px-1 py-0.5 font-bold ${
+                              pItem.tier === 'P1'
+                                ? pItem.urgent
+                                  ? 'bg-rose-500/25 text-rose-200'
+                                  : 'bg-amber-500/20 text-amber-200'
+                                : pItem.tier === 'P2'
+                                ? 'bg-cyan-500/15 text-cyan-200'
+                                : 'bg-teal-500/15 text-teal-200'
+                            }`}
+                          >
+                            {pItem.tier}
+                          </span>
+                          <span className="text-slate-300 leading-snug">
+                            <strong className="text-slate-200">{pItem.label}</strong>
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
@@ -572,8 +656,331 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
         </div>
       )}
 
+      {/* Sub-mode switcher + Live Priority / Jet-Lag Status Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex gap-1 rounded-xl border border-slate-800 bg-slate-900/90 p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => setProgramSubtab('weekly')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition ${
+              programSubtab === 'weekly'
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            Weekly Program
+          </button>
+          <button
+            type="button"
+            onClick={() => setProgramSubtab('travel')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition ${
+              programSubtab === 'travel'
+                ? 'bg-cyan-500/20 text-cyan-200'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Plane className="h-3.5 w-3.5" />
+            Traveling Mode{program.travel_mode?.enabled ? ' (ON)' : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => setProgramSubtab('holiday')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold transition ${
+              programSubtab === 'holiday'
+                ? 'bg-amber-500/20 text-amber-200'
+                : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Sun className="h-3.5 w-3.5" />
+            Climbing Holiday
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          {program.finger_priority && (
+            <span
+              title={program.finger_priority.action}
+              className={`rounded-lg border px-2.5 py-1 font-semibold ${
+                program.finger_priority.status === 'overdue'
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  : program.finger_priority.status === 'due_soon'
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+              }`}
+            >
+              Finger P1:{' '}
+              {program.finger_priority.effective_days_since !== null
+                ? `${program.finger_priority.effective_days_since}d ago`
+                : 'none logged'}
+              {program.finger_priority.status === 'overdue' ? ' (>7d Alert)' : ''}
+            </span>
+          )}
+          {program.jetlag_status?.active && (
+            <span
+              title={program.jetlag_status.guidance}
+              className="rounded-lg border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-200"
+            >
+              Jet-Lag Day {program.jetlag_status.day_index}/7
+            </span>
+          )}
+        </div>
+      </div>
+
+      {programSubtab === 'holiday' && (
+        <ClimbingHolidayPanel coachStatus={coachStatus} onProgramUpdated={loadProgram} />
+      )}
+
+      {programSubtab === 'travel' && (() => {
+        const tm: TravelModeConfig = program.travel_mode || DEFAULT_TRAVEL_MODE;
+        const eq = tm.equipment;
+        const targetSessions = (currentWeek?.sessions || []).filter((s) => s.status !== 'completed');
+        const applyPreset = (preset: 'boulder_only' | 'hotel' | 'home') => {
+          if (preset === 'boulder_only') {
+            void handleSaveTravelMode({
+              ...tm,
+              enabled: true,
+              equipment: {
+                portable_finger_block: true,
+                boulder_wall: true,
+                moonboard_or_system_board: false,
+                rope_lead_or_tr: false,
+                auto_belay: false,
+                spray_wall: false,
+                pullup_bar_or_hangboard: true,
+              },
+            });
+          } else if (preset === 'hotel') {
+            void handleSaveTravelMode({
+              ...tm,
+              enabled: true,
+              equipment: {
+                portable_finger_block: true,
+                boulder_wall: false,
+                moonboard_or_system_board: false,
+                rope_lead_or_tr: false,
+                auto_belay: false,
+                spray_wall: false,
+                pullup_bar_or_hangboard: false,
+              },
+            });
+          } else {
+            void handleSaveTravelMode({
+              ...tm,
+              enabled: false,
+              international_arrival_date: null,
+              equipment: {
+                portable_finger_block: true,
+                boulder_wall: true,
+                moonboard_or_system_board: true,
+                rope_lead_or_tr: true,
+                auto_belay: true,
+                spray_wall: true,
+                pullup_bar_or_hangboard: true,
+              },
+            });
+          }
+        };
+
+        return (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-cyan-500/30 bg-[#111827] p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="flex items-center gap-2 text-base font-semibold text-white">
+                    <Plane className="h-5 w-5 text-cyan-400" />
+                    Traveling Mode &amp; Equipment-Aware Swaps
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Tell the app what equipment you actually have (e.g. no spray wall or auto-belay for ARC) and any international arrival date for 7-day jet-lag recovery pacing.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={savingTravel}
+                  onClick={() => void handleSaveTravelMode({ ...tm, enabled: !tm.enabled })}
+                  className={`rounded-xl px-4 py-2 text-xs font-bold transition ${
+                    tm.enabled
+                      ? 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                      : 'border border-slate-700 bg-slate-900 text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  {tm.enabled ? 'Traveling Mode: ON' : 'Turn ON Traveling Mode'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => applyPreset('boulder_only')}
+                  className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1.5 font-semibold text-cyan-200 hover:bg-cyan-500/20"
+                >
+                  Preset: Boulder Gym Only (No Spray / Auto-Belay)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyPreset('hotel')}
+                  className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 font-semibold text-amber-200 hover:bg-amber-500/20"
+                >
+                  Preset: Hotel / No Gym (Portable Block)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyPreset('home')}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-medium text-slate-300 hover:bg-slate-800"
+                >
+                  Reset to Home Gym
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">Destination (optional)</label>
+                  <input
+                    type="text"
+                    value={tm.destination}
+                    onBlur={(e) => void handleSaveTravelMode({ ...tm, destination: e.target.value })}
+                    onChange={(e) =>
+                      setProgram((prev) =>
+                        prev ? { ...prev, travel_mode: { ...tm, destination: e.target.value } } : prev
+                      )
+                    }
+                    placeholder="e.g. Work trip / Europe"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                    International Arrival Date (triggers 7-day jet-lag window)
+                  </label>
+                  <input
+                    type="date"
+                    value={tm.international_arrival_date || ''}
+                    onChange={(e) =>
+                      void handleSaveTravelMode({
+                        ...tm,
+                        enabled: tm.enabled || Boolean(e.target.value),
+                        international_arrival_date: e.target.value || null,
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1.5 text-xs font-medium text-slate-300">Available Equipment</div>
+                <div className="flex flex-wrap gap-2">
+                  {TRAVEL_EQUIPMENT_LABELS.map(({ key, label }) => {
+                    const checked = Boolean(eq[key as keyof TravelEquipment]);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={savingTravel}
+                        onClick={() =>
+                          void handleSaveTravelMode({
+                            ...tm,
+                            equipment: { ...eq, [key]: !checked },
+                          })
+                        }
+                        className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                          checked
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-slate-800 bg-slate-950 text-slate-500 line-through hover:text-slate-300'
+                        }`}
+                      >
+                        {checked ? '✓ ' : ''}
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* 1-Click Travel Swaps for This Week */}
+            <div className="space-y-3">
+              <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Recommended Goal-Preserving Switches for {currentWeek?.week_code || 'This Week'}
+              </div>
+              {targetSessions.length === 0 ? (
+                <div className="rounded-xl border border-slate-800 bg-[#111827] p-4 text-xs text-slate-400">
+                  All planned sessions this week are already completed.
+                </div>
+              ) : (
+                targetSessions.map((ps) => {
+                  const swaps = ps.travel_swaps || program.travel_swaps_by_session?.[ps.id] || [];
+                  return (
+                    <div key={ps.id} className="rounded-2xl border border-slate-800 bg-[#111827] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="text-sm font-semibold text-white">
+                            {ps.weekday} ({ps.date.slice(5)}) — Planned: {ps.session_type}
+                          </span>
+                          <span className="ml-2 text-xs text-slate-400">
+                            {findMethodMeta(ps.drill_type)?.label || ps.drill_type}
+                          </span>
+                        </div>
+                      </div>
+                      {swaps.length === 0 ? (
+                        <div className="text-xs text-emerald-300">
+                          Your selected equipment covers this planned workout directly.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+                          {swaps.map((sw) => (
+                            <div
+                              key={sw.id}
+                              className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                            >
+                              <div className="space-y-1">
+                                <div className="flex items-start justify-between gap-2">
+                                  <span className="font-semibold text-white">{sw.label}</span>
+                                  {sw.preserves_finger_stimulus && (
+                                    <span className="shrink-0 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                      Finger P1
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-cyan-300">
+                                  {sw.session_type} · {sw.rope_mode}
+                                </div>
+                                <p className="text-[11px] leading-relaxed text-slate-300">{sw.dose_summary}</p>
+                                <p className="text-[10px] text-slate-500">{sw.why_it_fits}</p>
+                              </div>
+                              <div className="mt-3 flex gap-2 border-t border-slate-800 pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleApplyTravelSwapToPlan(ps, sw)}
+                                  className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-700 bg-slate-900 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                                >
+                                  <ArrowRightLeft className="h-3 w-3" />
+                                  Swap in Plan
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleLogTravelSwap(ps, sw)}
+                                  className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                                >
+                                  Log Now
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Pinned Current Week Hero Card */}
-      {currentWeek ? (
+      {programSubtab === 'weekly' && currentWeek ? (
         <section className="space-y-2">
           {renderWeekCard(currentWeek, { isCurrent: true, isHero: true })}
         </section>
@@ -591,7 +998,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
             <div className="text-xs text-slate-400">
               {coachStatus?.authenticated
                 ? 'Connected to your Antigravity subscription — adapts upcoming weeks from your logs & Feeling Strong scores.'
-                : 'agy CLI not signed in yet — clicking Adapt generates a 6-Pathway Rule Engine preview (or install agy CLI for Carbon High / Neon / Opus).'}
+                : 'agy CLI not signed in yet — clicking Adapt generates a 6-Pathway Rule Engine preview (or install agy CLI for Gemini 4 Carbon / Neon).'}
             </div>
           </div>
 
@@ -657,7 +1064,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
               ))}
             </div>
             <div className="text-[11px] text-slate-500">
-              Speed guide: Neon &amp; Carbon (Medium) typically take ~20–60s · Carbon (High) thinks deeper (~2–3.5 min).
+              Speed guide: Gemini 4 Neon typically takes ~15–35s · Gemini 4 Carbon thinks deeper (~2–3.5 min).
             </div>
           </div>
         </div>
@@ -772,6 +1179,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
       )}
 
       {/* Remaining Weeks Selector + Chronological Schedule */}
+      {programSubtab === 'weekly' && (
       <div className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 p-1 text-xs">
@@ -822,6 +1230,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
           )}
         </div>
       </div>
+      )}
 
       {/* Inline Session Edit Modal */}
       {editingSession && (
@@ -856,6 +1265,7 @@ export const ProgramView: React.FC<ProgramViewProps> = ({ onLogSession, onOpenSy
                   <option value="Endurance">Endurance</option>
                   <option value="Power Endurance">Power Endurance</option>
                   <option value="Strength">Strength</option>
+                  <option value="Conditioning">Conditioning</option>
                 </select>
               </div>
               <div>

@@ -157,6 +157,14 @@ function buildPlanMatch(
   const label = `${nextPs.weekday} (${nextPs.date.slice(5)}) · ${nextPs.session_type}${
     nextPs.include_finger ? ' + Finger' : ''
   }`;
+  if (nextPs.session_type === 'Conditioning') {
+    return {
+      status: 'green',
+      session_label: label,
+      advice: 'Conditioning, mobility, and antagonist work supports recovery and joint health on any battery level.',
+    };
+  }
+
   if (nextPs.session_type === 'Power Endurance') {
     if (f < 45 || score < 45) {
       return {
@@ -371,6 +379,11 @@ export function computeClientDailyBattery(input: {
     }).length;
 
     for (const c of cRows) {
+      if (c.session_type === 'Conditioning') {
+        dayFDrain += 2;
+        dayNDrain += 1;
+        continue;
+      }
       const dur = clamp(c.duration_min || c.arc_minutes || (c.session_type === 'Strength' ? 45 : 65), 15, 180);
       const rpe = clamp(c.rpe || 6.5, 2, 10);
       const pump = clamp(c.peak_pump || 4, 1, 10);

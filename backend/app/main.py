@@ -23,9 +23,12 @@ from app.ai_coach import (
     apply_program_adaptation,
     build_coach_context_pack,
     get_agy_status,
+    parse_thecrag_url_metadata,
     propose_program_adaptation,
+    run_climbing_holiday_analysis,
     run_coach_query,
     spawn_agy_login,
+    stream_climbing_holiday_sse,
     stream_coach_query_sse,
     stream_program_adaptation_sse,
     undo_last_program_revision,
@@ -34,10 +37,15 @@ from app.analytics import (
     compute_climbing_with_watch,
     compute_daily_battery,
     compute_health_readiness_series,
+    compute_training_priorities_and_travel,
     compute_watch_sync_reminder,
     enrich_finger_sessions,
+    get_climbing_holiday_config,
     get_dashboard_payload,
     get_program_payload,
+    get_travel_mode_config,
+    save_climbing_holiday_config,
+    save_travel_mode_config,
 )
 from app.db import (
     DEFAULT_DB_PATH,
@@ -146,7 +154,6 @@ class SettingsUpdateRequest(BaseModel):
     icloud_inbox_dir: str | None = None
     model_slug_carbon_high: str | None = None
     model_slug_neon: str | None = None
-    model_slug_opus: str | None = None
 
 
 class FingerSessionCreate(BaseModel):
@@ -246,6 +253,31 @@ class DailyCheckinUpsertRequest(BaseModel):
     sleep_feeling: str | None = None
     forearm_feeling: str | None = None
     notes: str | None = None
+
+
+class TravelModeUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    destination: str | None = None
+    international_arrival_date: str | None = None
+    timezone_shift_hours: int | None = None
+    equipment: dict[str, bool] | None = None
+
+
+class ClimbingHolidayRequest(BaseModel):
+    thecrag_url: str = ""
+    location: str = ""
+    start_date: str = ""
+    end_date: str = ""
+    effective_climbing_days: int = 5
+    jetlag_on_arrival: bool = False
+    target_onsight_grade: str = "6a+–6b+"
+    target_redpoint_grade: str = "6c–7a+"
+    route_styles: list[str] = Field(default_factory=list)
+    trip_focus: str = "balanced"
+    climate_conditions: str = "mild"
+    has_portable_block: bool = True
+    extra_notes: str = ""
+    model: str = "carbon_high"
 
 
 @app.get("/api/healthcheck")
@@ -713,19 +745,100 @@ def api_get_settings() -> dict[str, str]:
             "icloud_inbox_dir": display_icloud,
             "model_slug_carbon_high": get_setting(conn, "model_slug_carbon_high", ""),
             "model_slug_neon": get_setting(conn, "model_slug_neon", ""),
-            "model_slug_opus": get_setting(conn, "model_slug_opus", ""),
         }
 
 
 @app.post("/api/settings")
 def api_update_settings(req: SettingsUpdateRequest) -> dict[str, str]:
     with db_session(DEFAULT_DB_PATH) as conn:
-        for field in ("icloud_inbox_dir", "model_slug_carbon_high", "model_slug_neon", "model_slug_opus"):
+        for field in ("icloud_inbox_dir", "model_slug_carbon_high", "model_slug_neon"):
             val = getattr(req, field)
             if val is not None:
                 clean = sanitize_display_path(val) if field == "icloud_inbox_dir" else val.strip()
                 set_setting(conn, field, clean)
     return api_get_settings()
+
+
+@app.get("/api/travel-mode")
+def api_get_travel_mode() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        prog = get_program_payload(conn)
+        return {
+            "travel_mode": prog["travel_mode"],
+            "jetlag_status": prog["jetlag_status"],
+            "finger_priority": prog["finger_priority"],
+            "travel_swaps_by_session": prog["travel_swaps_by_session"],
+        }
+
+
+@app.put("/api/travel-mode")
+def api_update_travel_mode(req: TravelModeUpdateRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        save_travel_mode_config(conn, req.model_dump(exclude_none=True))
+        write_shared_iphone_bundle(conn)
+        prog = get_program_payload(conn)
+        return {
+            "travel_mode": prog["travel_mode"],
+            "jetlag_status": prog["jetlag_status"],
+            "finger_priority": prog["finger_priority"],
+            "travel_swaps_by_session": prog["travel_swaps_by_session"],
+        }
+
+
+@app.get("/api/holiday")
+def api_get_holiday() -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        cfg = get_climbing_holiday_config(conn)
+        preview = parse_thecrag_url_metadata(cfg.get("thecrag_url", ""), fetch_live=False)
+        latest_report = None
+        conv_id = cfg.get("last_conversation_id")
+        if conv_id:
+            row = conn.execute(
+                "SELECT id, created_at, model_requested, model_resolved, mode, prompt_question, response_markdown, duration_sec FROM coach_conversations WHERE id = ?",
+                (conv_id,),
+            ).fetchone()
+            if row:
+                latest_report = dict(row)
+        if not latest_report:
+            row = conn.execute(
+                "SELECT id, created_at, model_requested, model_resolved, mode, prompt_question, response_markdown, duration_sec FROM coach_conversations WHERE mode = 'climbing_holiday' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                latest_report = dict(row)
+        return {
+            "config": cfg,
+            "crag_preview": preview,
+            "latest_report": latest_report,
+        }
+
+
+@app.put("/api/holiday")
+def api_update_holiday(req: ClimbingHolidayRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        payload = req.model_dump(exclude={"model"})
+        cfg = save_climbing_holiday_config(conn, payload)
+        preview = parse_thecrag_url_metadata(cfg.get("thecrag_url", ""), fetch_live=False)
+        return {"config": cfg, "crag_preview": preview}
+
+
+@app.post("/api/holiday/analyze")
+async def api_analyze_holiday(req: ClimbingHolidayRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        try:
+            payload = req.model_dump(exclude={"model"})
+            return await run_climbing_holiday_analysis(conn, req.model, payload, allow_fallback=False)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/holiday/analyze/stream")
+async def api_analyze_holiday_stream(req: ClimbingHolidayRequest) -> StreamingResponse:
+    payload = req.model_dump(exclude={"model"})
+    return StreamingResponse(
+        stream_climbing_holiday_sse(DEFAULT_DB_PATH, req.model, payload),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 if FRONTEND_DIST.is_dir():

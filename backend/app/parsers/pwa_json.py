@@ -514,18 +514,45 @@ def mark_matching_program_sessions(conn: sqlite3.Connection, entries: list[dict[
         sess_date = str(item.get("date") or "")[:10]
         if not sess_date:
             continue
-        adherence = str(item.get("adherence_status") or "planned")
-        new_status = "modified" if adherence in ("modified", "changed") else "completed"
-        if new_status == "modified":
-            conn.execute(
-                "UPDATE program_sessions SET status = 'modified' WHERE date = ? AND status IN ('planned', 'completed')",
-                (sess_date,),
-            )
-        else:
-            conn.execute(
-                "UPDATE program_sessions SET status = 'completed' WHERE date = ? AND status = 'planned'",
-                (sess_date,),
-            )
+        entry_type = str(item.get("type") or "")
+        adherence = str(item.get("adherence_status") or "planned").strip().lower()
+        logged_stype = str(item.get("session_type") or "").strip().lower()
+        explicit_modified = adherence in ("modified", "changed")
+
+        prog_rows = conn.execute(
+            "SELECT id, session_type, include_finger, status FROM program_sessions WHERE date = ?",
+            (sess_date,),
+        ).fetchall()
+        for pr in prog_rows:
+            cur_status = str(pr["status"] or "planned")
+            planned_stype = str(pr["session_type"] or "").strip().lower()
+            inc_finger = int(pr["include_finger"] or 0)
+
+            if entry_type == "finger":
+                if explicit_modified:
+                    if cur_status in ("planned", "completed"):
+                        conn.execute(
+                            "UPDATE program_sessions SET status = 'modified' WHERE id = ?",
+                            (pr["id"],),
+                        )
+                elif inc_finger == 1 and cur_status == "planned":
+                    conn.execute(
+                        "UPDATE program_sessions SET status = 'completed' WHERE id = ?",
+                        (pr["id"],),
+                    )
+            else:
+                pillar_mismatch = bool(logged_stype and planned_stype and logged_stype != planned_stype)
+                if explicit_modified or pillar_mismatch:
+                    if cur_status in ("planned", "completed"):
+                        conn.execute(
+                            "UPDATE program_sessions SET status = 'modified' WHERE id = ?",
+                            (pr["id"],),
+                        )
+                elif cur_status == "planned":
+                    conn.execute(
+                        "UPDATE program_sessions SET status = 'completed' WHERE id = ?",
+                        (pr["id"],),
+                    )
 
 
 def parse_daily_checkins_payload(payload: Any) -> list[dict[str, Any]]:

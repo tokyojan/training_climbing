@@ -18,4 +18,4 @@ frontend/dist/
 
 # macOS & local review artifacts
 .DS_Store
-CODE_REVIEW_REPORT.md
+CODE_REVIEW_REPORT*.md

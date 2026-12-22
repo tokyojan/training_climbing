@@ -15,6 +15,7 @@ from app.db import (
     INBOX_DIR,
     PROJECT_ROOT,
     SCHEMA_VERSION,
+    cleanup_template_weeknotes_and_duplicate_memory,
     get_ingested_file,
     get_setting,
     mark_ingested_file,
@@ -95,12 +96,18 @@ def ensure_shared_icloud_inbox(conn: sqlite3.Connection) -> tuple[Path | None, s
 
 
 def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build combined program + recent Apple Watch health + check-ins + battery bundle for iPhone sync."""
-    from app.analytics import compute_daily_battery, compute_health_readiness_series, get_program_payload
+    """Build combined program + recent Apple Watch health + check-ins + battery + travel bundle for iPhone sync."""
+    from app.analytics import (
+        compute_daily_battery,
+        compute_health_readiness_series,
+        get_program_payload,
+        get_travel_mode_config,
+    )
 
     prog = get_program_payload(conn)
     health = compute_health_readiness_series(conn, limit=45)
     battery = compute_daily_battery(conn)
+    travel_mode = get_travel_mode_config(conn)
     compact_days = [
         {
             "date": r["date"],
@@ -138,6 +145,7 @@ def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "daily_health": compact_days,
         "daily_checkins": checkin_rows,
         "daily_battery": compact_battery,
+        "travel_mode": travel_mode,
     }
 
 
@@ -271,11 +279,18 @@ def _ensure_v3_migration(conn: sqlite3.Connection) -> tuple[bool, bool]:
     if ver == SCHEMA_VERSION:
         return False, False
 
+    cleanup_template_weeknotes_and_duplicate_memory(conn)
+    if ver == "3":
+        # v4 adds Watch HR start-delay/coverage quality columns & cleans template weeknotes;
+        # re-scan zip exports once without re-ingesting old Apple Notes.
+        set_setting(conn, "schema_version", SCHEMA_VERSION)
+        return False, True
+
     conn.execute("UPDATE finger_sessions SET tendon_left = 0, tendon_right = 0, pain_notes = NULL")
     conn.execute("UPDATE climbing_sessions SET tendon_left = 0, tendon_right = 0, pain_flag = 0, primary_limiter = NULL")
     seed_coach_memory_if_empty(conn, TRAINING_PRINCIPLES)
     set_setting(conn, "schema_version", SCHEMA_VERSION)
-    # In v3 we backfill pre-2024-06 health data once so 1Y and Max Bevel charts have full history
+    # Full backfill of pre-2024-06 health data once so 1Y and Max Bevel charts have full history
     return True, True
 
 

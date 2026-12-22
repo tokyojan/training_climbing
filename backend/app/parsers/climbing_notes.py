@@ -332,6 +332,13 @@ def parse_climbing_note_text(text: str, source_name: str = "apple_notes") -> Par
             pre = "\n".join(ln for ln in week_preamble if ln.strip()).strip()
             has_days = any(s["week_code"] == current_wk.lower() for s in sessions)
             if pre and not has_days:
+                is_template_example = "## 20" in pre and (
+                    "Flags:" in pre or "Tendon:" in pre or "Limiter:" in pre
+                )
+                if is_template_example:
+                    week_preamble = []
+                    week_is_deload = 0
+                    return
                 sess_date = week_code_to_date(current_wk, 1)
                 stype, drill, rope_mode, category, loc_style = _classify_session_v2(pre)
                 sessions.append(

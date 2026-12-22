@@ -33,7 +33,7 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
   pumpScale,
 }) => {
   const [subtab, setSubtab] = useState<'logs' | 'watch' | 'pump'>('logs');
-  const [pillarFilter, setPillarFilter] = useState<'ALL' | 'Endurance' | 'Power Endurance' | 'Strength' | 'DELOAD'>('ALL');
+  const [pillarFilter, setPillarFilter] = useState<'ALL' | 'Endurance' | 'Power Endurance' | 'Strength' | 'Conditioning' | 'DELOAD'>('ALL');
 
   const filteredSessions = sessions.filter((s) => {
     if (pillarFilter === 'ALL') return true;
@@ -50,7 +50,7 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
             Climbing Sessions & Watch Telemetry
           </h2>
           <p className="text-xs text-slate-400">
-            Organized across Endurance, Power Endurance, and Strength with Feeling Strong (1–5), Sleep Score, Pump, and Watch HR drift.
+            Organized across Endurance, Power Endurance, Strength, and Conditioning with Feeling Strong (1–5), Sleep Score, Pump, and Watch HR drift.
           </p>
         </div>
 
@@ -101,7 +101,7 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
           )}
 
           <div className="flex flex-wrap gap-1.5">
-            {(['ALL', 'Endurance', 'Power Endurance', 'Strength', 'DELOAD'] as const).map((c) => (
+            {(['ALL', 'Endurance', 'Power Endurance', 'Strength', 'Conditioning', 'DELOAD'] as const).map((c) => (
               <button
                 key={c}
                 onClick={() => setPillarFilter(c)}
@@ -136,6 +136,8 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                             ? 'bg-emerald-500/15 text-emerald-300'
                             : s.session_type === 'Power Endurance'
                             ? 'bg-amber-500/15 text-amber-300'
+                            : s.session_type === 'Conditioning'
+                            ? 'bg-teal-500/15 text-teal-300'
                             : 'bg-violet-500/15 text-violet-300'
                         }`}
                       >
@@ -202,6 +204,20 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                           {s.watch_hr_drift ? ` (${s.watch_hr_drift > 0 ? '+' : ''}${s.watch_hr_drift})` : ''}
                         </span>
                       )}
+                      {s.watch_hr_warning && (
+                        <span
+                          title={s.watch_hr_warning}
+                          className={`rounded px-2 py-0.5 ${
+                            s.watch_hr_quality === 'poor' || s.watch_hr_quality === 'missing'
+                              ? 'bg-rose-500/15 text-rose-300'
+                              : 'bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          {s.watch_hr_avg === null && (s.watch_hr_quality === 'poor' || s.watch_hr_quality === 'missing')
+                            ? 'Watch HR unreliable'
+                            : s.watch_hr_warning}
+                        </span>
+                      )}
                     </div>
                   </div>
                   {s.grades_summary && (!s.set_logs || s.set_logs.length === 0) && (
@@ -259,6 +275,7 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                   <th className="px-4 py-3">Start Time</th>
                   <th className="px-4 py-3">Duration</th>
                   <th className="px-4 py-3">HR Avg / Min / Max</th>
+                  <th className="px-4 py-3">HR Quality</th>
                   <th className="px-4 py-3">Active kcal</th>
                   <th className="px-4 py-3">Weather</th>
                 </tr>
@@ -270,6 +287,27 @@ export const ClimbingView: React.FC<ClimbingViewProps> = ({
                     <td className="px-4 py-2.5 text-slate-300">{w.duration_min} min</td>
                     <td className="px-4 py-2.5 text-cyan-300">
                       {w.hr_avg ?? '—'} ({w.hr_min ?? '—'}–{w.hr_max ?? '—'}) bpm
+                    </td>
+                    <td className="px-4 py-2.5">
+                      {w.hr_quality === 'good' ? (
+                        <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-300">
+                          Good ({Math.round(w.hr_coverage_pct ?? 100)}%)
+                        </span>
+                      ) : w.hr_quality === 'partial' ? (
+                        <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-300">
+                          Partial (+{(w.hr_start_delay_min ?? 0).toFixed(1)}m start · {Math.round(w.hr_coverage_pct ?? 0)}%)
+                        </span>
+                      ) : w.hr_quality === 'poor' ? (
+                        <span className="rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300">
+                          Poor (+{(w.hr_start_delay_min ?? 0).toFixed(1)}m start · {Math.round(w.hr_coverage_pct ?? 0)}%)
+                        </span>
+                      ) : w.hr_quality === 'missing' ? (
+                        <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-400">
+                          No HR
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">—</span>
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-slate-300">{w.active_kcal ?? '—'} kcal</td>
                     <td className="px-4 py-2.5 text-slate-400">

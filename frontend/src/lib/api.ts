@@ -1,21 +1,26 @@
 import type {
   AdaptPreview,
   AppSettings,
+  ClimbingHolidayConfig,
   ClimbingSession,
   CoachConversation,
   CoachMemoryItem,
   CoachStatus,
+  CragPreview,
   DailyBatteryPayload,
   DailyCheckinRow,
   DailyHealthRow,
   DashboardPayload,
   FingerSession,
+  HolidayPayload,
   PlannedWeek,
   ProgramPayload,
   ProgramSession,
   ProgramWeek,
   PumpScaleRow,
   SyncStatus,
+  TrainingPrioritiesPayload,
+  TravelModeConfig,
   WatchWorkout,
 } from '../types';
 
@@ -283,6 +288,7 @@ export const api = {
       daily_health: DailyHealthRow[];
       daily_checkins?: DailyCheckinRow[];
       daily_battery?: DailyBatteryPayload;
+      travel_mode?: TravelModeConfig;
     }>('/api/sync/bundle'),
 
   syncAppleNotes: () =>
@@ -337,6 +343,33 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  getTravelMode: () => requestJson<TrainingPrioritiesPayload>('/api/travel-mode'),
+  updateTravelMode: (payload: Partial<TravelModeConfig>) =>
+    requestJson<TrainingPrioritiesPayload>('/api/travel-mode', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getHoliday: () => requestJson<HolidayPayload>('/api/holiday'),
+  saveHoliday: (payload: Partial<ClimbingHolidayConfig>) =>
+    requestJson<{ config: ClimbingHolidayConfig; crag_preview: CragPreview }>('/api/holiday', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  analyzeHolidayStream: (
+    payload: Partial<ClimbingHolidayConfig> & { model: string },
+    onProgress: (ev: SseProgressEvent) => void,
+    signal?: AbortSignal
+  ) =>
+    streamRequest<CoachConversation & { crag_preview?: CragPreview }>(
+      '/api/holiday/analyze/stream',
+      payload,
+      onProgress,
+      signal
+    ),
 
   getSyncStatus: () => requestJson<SyncStatus>('/api/sync/status'),
 };

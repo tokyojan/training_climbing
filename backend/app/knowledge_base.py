@@ -29,6 +29,14 @@ TRAINING_PRINCIPLES: list[tuple[str, str]] = [
         "rule",
         "Peaking & Taper (R25): Maintain finger force and crisp moves while shifting toward goal-route styles; taper 1–2 weeks prior by cutting duration 40–60% while keeping intensity sharp.",
     ),
+    (
+        "rule",
+        "Jet-Lag Recovery Window (~7 Days): After international travel (>=3h timezone shift), allow ~7 days for circadian & autonomic recovery—cap deep-pump Power Endurance early in the week while keeping crisp, low-volume finger recruitment and mobility.",
+    ),
+    (
+        "rule",
+        "Finger Strength Retention (<7-Day Window) & Workout Priority: Going >7 days without high-recruitment finger loading risks finger strength loss unless substituted by MoonBoard or steep small-edge limit bouldering. Prioritize P1 Anchor (Finger Force) -> P2 Primary Climb -> P3 Conditioning/Mobility.",
+    ),
 ]
 
 TECHNIQUE_MENTAL_CUES: list[dict[str, str]] = [
@@ -598,6 +606,126 @@ CLIMBING_METHOD_CATALOG: dict[str, list[dict[str, Any]]] = {
                 "howToProgress": "Track fewer hangs per try, cleaner rests, and higher high-points.",
                 "commonMistakes": [
                     "Resting only 10 minutes or skipping a proper warm-up on a cold crag morning.",
+                ],
+            },
+        },
+    ],
+    "Conditioning": [
+        {
+            "id": "hip_thoracic_mobility",
+            "label": "Hip, Thoracic & Climbing Yoga Flow (15–25 min)",
+            "source": "Mobility & Prehab Protocol",
+            "dose_hint": "15–25 min dynamic flow: 8–10 reps/side for hips + 45–60s thoracic openers.",
+            "stop_rule": "Move smoothly into comfortable range—never force sharp joint pinches.",
+            "default_rope_modes": ["Floor / Mat", "Pre-Climb Warmup", "Rest Day / Hotel"],
+            "details": {
+                "summary": "A climbing-focused yoga and mobility sequence that opens hips for high steps/turn-ins and unlocks the upper back for overhead reach.",
+                "whatItTrains": "Active hip abduction/external rotation, ankle dorsiflexion, and thoracic extension/rotation.",
+                "howToPickLoadOrGrade": "Bodyweight only; use a light band or wooden stick for shoulder pass-throughs if handy.",
+                "stepByStep": [
+                    "Dynamic hips: Cossack squats (8/side), deep frog rock-backs (10 reps), and 90/90 hip switches (8/side).",
+                    "Upper back & chest: kneeling thoracic arch on a bench/bed (8 slow breaths), open-book rotations (8/side), and slow pass-throughs (10 reps).",
+                    "Finish with 60s pigeon or butterfly hip opener per side while breathing slowly through the nose.",
+                ],
+                "whenToStop": "Ease off immediately if you feel pinching at the front of the hip or sharp shoulder discomfort.",
+                "howToProgress": "Sink slightly deeper into Cossack squats and hold end-ranges actively for 2–3 seconds before adding range.",
+                "commonMistakes": [
+                    "Rushing through stretches while holding your breath instead of relaxing into each exhale.",
+                ],
+            },
+        },
+        {
+            "id": "forearm_antagonist_prehab",
+            "label": "Forearm Extensors, Wrist & Finger Antagonists (10–12 min)",
+            "source": "Elbow & Forearm Balance Protocol",
+            "dose_hint": "3 sets × 15–20 controlled reps per movement, 45–60s rest (light-moderate burn).",
+            "stop_rule": "Keep weight light enough that every eccentric lowering phase lasts 3 full seconds.",
+            "default_rope_modes": ["Floor / Mat", "Gym Floor", "Hotel / Portable"],
+            "details": {
+                "summary": "Balances heavy gripping and crimping by strengthening the muscles that open the fingers, extend the wrists, and rotate the forearm.",
+                "whatItTrains": "Extensor endurance, elbow-tendon resilience, and balanced wrist tracking under steep climbing loads.",
+                "howToPickLoadOrGrade": "Use a 1–3 kg dumbbell/water bottle or light finger band—stop with 2–3 smooth reps left.",
+                "stepByStep": [
+                    "Eccentric reverse wrist curls: 3 × 15–20 reps (lift with help, lower slowly over 3s).",
+                    "Finger-extensor band openings: 3 × 20 reps with a crisp 1s spread hold.",
+                    "Pronator/supinator hammer rotations: 3 × 12 slow reps each way with elbow tucked at 90°.",
+                ],
+                "whenToStop": "Stop if you feel sharp pain on the outside or inside elbow bone; lower the load.",
+                "howToProgress": "Add 2–3 reps up to 20 before nudging dumbbell weight up by 0.5–1 kg.",
+                "commonMistakes": [
+                    "Swinging heavy weights fast instead of slowing down the lowering phase.",
+                ],
+            },
+        },
+        {
+            "id": "shoulder_scapular_stability",
+            "label": "Scapular Pulls, Rotator Cuff & Overhead Push Balance (15–20 min)",
+            "source": "Shoulder Stability & Antagonist Protocol",
+            "dose_hint": "3 sets × 8–12 crisp reps per exercise, 60–90s rest between sets.",
+            "stop_rule": "Keep ribs down and shoulder blades controlled—never shrug toward the ears.",
+            "default_rope_modes": ["Gym Floor", "Pull-Up Bar + Band", "Floor / Mat"],
+            "details": {
+                "summary": "Keeps shoulders solid on lock-offs and dynamic moves by pairing scapular control with pushing antagonists.",
+                "whatItTrains": "Lower-trap/scapular upward rotation, external rotator cuff strength, and chest/shoulder push balance.",
+                "howToPickLoadOrGrade": "Light band or bodyweight; choose push-up/press variations where the last 2 reps stay strict.",
+                "stepByStep": [
+                    "Scapular pull-ups (straight arms): 3 × 8–10 reps with a 2s pause at the top.",
+                    "Prone or band I-Y-T raises: 3 × 6–8 slow reps each position.",
+                    "External cuff rotations (elbow tucked): 3 × 12/side.",
+                    "Push-ups or overhead dumbbell press: 3 × 8–12 smooth reps.",
+                ],
+                "whenToStop": "Stop the set if your lower back arches excessively or shoulders roll forward.",
+                "howToProgress": "Slow down the pause on scapular pulls or progress push-ups (floor → elevated feet / rings).",
+                "commonMistakes": [
+                    "Skipping rotator-cuff and pushing work until a shoulder starts feeling cranky.",
+                ],
+            },
+        },
+        {
+            "id": "climbing_core_tension",
+            "label": "Climbing Core & Posterior-Chain Tension (15–20 min)",
+            "source": "Steep Body-Tension Protocol",
+            "dose_hint": "3–4 sets × 6–10 crisp reps or 20–30s high-tension holds, 60–90s rest.",
+            "stop_rule": "Stop the set as soon as your lower back sags or swings take over.",
+            "default_rope_modes": ["Pull-Up Bar", "Floor / Mat", "Gym Floor"],
+            "details": {
+                "summary": "Builds front-to-back body tension so your toes stay glued on steep overhangs and heel hooks pull harder.",
+                "whatItTrains": "Anterior core anti-extension, anti-rotation stability, and hamstring/glute heel-hook drive.",
+                "howToPickLoadOrGrade": "Pick the hardest progression you can control strictly for 6–10 reps or 25 seconds.",
+                "stepByStep": [
+                    "Hanging knee/toes-to-bar raises or front-lever tucks: 3 × 6–8 controlled reps (no kipping).",
+                    "Hollow-body hold (or dead-bug progression): 3 × 20–30s keeping low back pressed flat.",
+                    "Anti-rotation Pallof press (or side plank with leg lift): 3 × 10/side or 25s/side.",
+                    "Single-leg glute-hamstring bridge (feet on bench/wall): 3 × 8–10/side.",
+                ],
+                "whenToStop": "Cut the hold early if you lose neutral spine position or start holding your breath.",
+                "howToProgress": "Extend lever arm gradually (bent knees → one leg out → straight legs) before adding sets.",
+                "commonMistakes": [
+                    "Doing 50 fast crunches instead of short, climbing-specific high-tension holds.",
+                ],
+            },
+        },
+        {
+            "id": "active_recovery_stretching",
+            "label": "Evening Static Stretching & Breathing Reset (15–20 min)",
+            "source": "Recovery & Down-Regulation Protocol",
+            "dose_hint": "60–90s gentle static holds per muscle group + 5 min slow nasal breathing.",
+            "stop_rule": "Keep stretch intensity mild (4–5/10); never push into discomfort right before sleep.",
+            "default_rope_modes": ["Floor / Mat", "Rest Day / Hotel"],
+            "details": {
+                "summary": "A calming end-of-day reset ideal for rest days, de-load weeks, and recovering from long-haul jet-lag.",
+                "whatItTrains": "Tissue relaxation, soft-tissue range of motion, and parasympathetic (rest-and-digest) down-regulation.",
+                "howToPickLoadOrGrade": "No equipment required—floor, folded towel, or doorway works anywhere.",
+                "stepByStep": [
+                    "Forearm flexor & extensor wall/floor stretches: 60s each side.",
+                    "Doorway chest + kneeling lat stretch: 60–90s each side.",
+                    "Hamstring strap/towel stretch + figure-4 glute opener + calf stretch: 60–90s each side.",
+                    "Finish lying flat with 4s inhale / 6s exhale nasal breathing for 3–5 minutes.",
+                ],
+                "whenToStop": "Back off slightly if a muscle shakes or breathing stops feeling effortless.",
+                "howToProgress": "Pair consistently with travel evenings and hard Power Endurance days; measure success by calmer morning HRV/rested feel.",
+                "commonMistakes": [
+                    "Turning a calming evening stretch into aggressive forced splits.",
                 ],
             },
         },

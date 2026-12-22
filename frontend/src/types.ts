@@ -1,4 +1,4 @@
-export type SessionPillar = 'Endurance' | 'Power Endurance' | 'Strength';
+export type SessionPillar = 'Endurance' | 'Power Endurance' | 'Strength' | 'Conditioning';
 
 export interface DailyHealthRow {
   date: string;
@@ -178,6 +178,11 @@ export interface WatchWorkout {
   humidity_pct: number | null;
   timezone: string | null;
   indoor: number | null;
+  hr_sample_count?: number | null;
+  hr_start_delay_min?: number | null;
+  hr_coverage_pct?: number | null;
+  hr_max_gap_min?: number | null;
+  hr_quality?: 'good' | 'partial' | 'poor' | 'missing' | null;
 }
 
 export interface ClimbingSetLog {
@@ -231,6 +236,117 @@ export interface ClimbingSession {
   watch_duration_min?: number | null;
   watch_hr_avg?: number | null;
   watch_hr_drift?: number | null;
+  watch_hr_quality?: 'good' | 'partial' | 'poor' | 'missing' | null;
+  watch_hr_warning?: string | null;
+}
+
+export interface PriorityStackItem {
+  tier: 'P1' | 'P2' | 'P3';
+  role: string;
+  label: string;
+  detail: string;
+  urgent?: boolean;
+  drill_id?: string | null;
+}
+
+export interface ConditioningAddon {
+  drill_id: string;
+  label: string;
+  duration_min: string;
+  reason: string;
+}
+
+export interface TravelEquipment {
+  portable_finger_block: boolean;
+  boulder_wall: boolean;
+  moonboard_or_system_board: boolean;
+  rope_lead_or_tr: boolean;
+  auto_belay: boolean;
+  spray_wall: boolean;
+  pullup_bar_or_hangboard: boolean;
+}
+
+export interface TravelModeConfig {
+  enabled: boolean;
+  destination: string;
+  international_arrival_date: string | null;
+  timezone_shift_hours: number;
+  equipment: TravelEquipment;
+}
+
+export interface JetLagStatus {
+  active: boolean;
+  arrival_date: string | null;
+  day_index: number | null;
+  days_remaining: number;
+  phase: 'none' | 'acute' | 'realigning';
+  source: string | null;
+  summary: string;
+  guidance: string;
+}
+
+export interface FingerPriorityStatus {
+  status: 'on_track' | 'due_soon' | 'overdue';
+  last_direct_date: string | null;
+  days_since_direct: number | null;
+  last_substitute_date: string | null;
+  last_substitute_drill: string | null;
+  days_since_substitute: number | null;
+  effective_days_since: number | null;
+  headline: string;
+  action: string;
+}
+
+export interface TravelSwapOption {
+  id: string;
+  label: string;
+  session_type: SessionPillar;
+  drill_type: string;
+  rope_mode: string;
+  dose_summary: string;
+  why_it_fits: string;
+  preserves_finger_stimulus: boolean;
+}
+
+export interface TrainingPrioritiesPayload {
+  jetlag_status: JetLagStatus;
+  finger_priority: FingerPriorityStatus;
+  travel_mode: TravelModeConfig;
+  travel_swaps_by_session: Record<string, TravelSwapOption[]>;
+}
+
+export interface ClimbingHolidayConfig {
+  thecrag_url: string;
+  location: string;
+  start_date: string;
+  end_date: string;
+  effective_climbing_days: number;
+  jetlag_on_arrival: boolean;
+  target_onsight_grade: string;
+  target_redpoint_grade: string;
+  route_styles: string[];
+  trip_focus: 'onsight_volume' | 'balanced' | 'redpoint_project';
+  climate_conditions: 'hot_humid' | 'mild' | 'cool_crisp';
+  has_portable_block: boolean;
+  extra_notes: string;
+  last_conversation_id?: number | null;
+}
+
+export interface CragPreview {
+  valid_url: boolean;
+  url: string;
+  country: string;
+  area: string;
+  breadcrumb: string;
+  page_title?: string;
+  meta_description?: string;
+  fetched_live?: boolean;
+}
+
+export interface HolidayPayload {
+  config: ClimbingHolidayConfig;
+  crag_preview: CragPreview;
+  latest_report: CoachConversation | null;
 }
 
 export interface ProgramSession {
@@ -259,6 +375,9 @@ export interface ProgramSession {
   updated_at?: string;
   change_type?: 'updated' | 'unchanged' | 'new';
   previous_summary?: string | null;
+  priority_stack?: PriorityStackItem[];
+  conditioning_addon?: ConditioningAddon;
+  travel_swaps?: TravelSwapOption[];
 }
 
 export interface ProgramWeek {
@@ -310,6 +429,10 @@ export interface ProgramPayload {
     summary: string;
   }>;
   watch_reminder?: WatchSyncReminder;
+  travel_mode?: TravelModeConfig;
+  jetlag_status?: JetLagStatus;
+  finger_priority?: FingerPriorityStatus;
+  travel_swaps_by_session?: Record<string, TravelSwapOption[]>;
 }
 
 export interface AdaptPreview {
@@ -455,6 +578,9 @@ export interface DashboardPayload {
   };
   alerts: Array<{ level: string; title: string; detail: string }>;
   watch_reminder?: WatchSyncReminder;
+  travel_mode?: TravelModeConfig;
+  jetlag_status?: JetLagStatus;
+  finger_priority?: FingerPriorityStatus;
   health: {
     series: DailyHealthRow[];
     latest: DailyHealthRow | null;
@@ -480,6 +606,7 @@ export interface DashboardPayload {
       endurance_count: number;
       power_endurance_count: number;
       strength_count: number;
+      conditioning_count?: number;
       is_deload: number;
       peak_pickup_kg: number | null;
       peak_pickup_pct_bw: number | null;
@@ -545,7 +672,6 @@ export interface AppSettings {
   icloud_inbox_dir: string;
   model_slug_carbon_high: string;
   model_slug_neon: string;
-  model_slug_opus: string;
 }
 
 export interface SyncStatus {

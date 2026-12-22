@@ -12,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 INBOX_DIR = DATA_DIR / "inbox"
 DEFAULT_DB_PATH = DATA_DIR / "coach.db"
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 
 def utc_now_iso() -> str:
@@ -22,8 +22,9 @@ def utc_now_iso() -> str:
 def get_connection(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn = sqlite3.connect(str(path), timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000;")
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
@@ -86,7 +87,12 @@ CREATE TABLE IF NOT EXISTS watch_workouts (
     temp_c REAL,
     humidity_pct REAL,
     timezone TEXT,
-    indoor INTEGER
+    indoor INTEGER,
+    hr_sample_count INTEGER,
+    hr_start_delay_min REAL,
+    hr_coverage_pct REAL,
+    hr_max_gap_min REAL,
+    hr_quality TEXT
 );
 
 CREATE TABLE IF NOT EXISTS finger_sessions (
@@ -296,6 +302,12 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         _ensure_column(conn, "climbing_sessions", "deviation_reason", "TEXT")
         _ensure_column(conn, "climbing_sessions", "sets_json", "TEXT")
 
+        _ensure_column(conn, "watch_workouts", "hr_sample_count", "INTEGER")
+        _ensure_column(conn, "watch_workouts", "hr_start_delay_min", "REAL")
+        _ensure_column(conn, "watch_workouts", "hr_coverage_pct", "REAL")
+        _ensure_column(conn, "watch_workouts", "hr_max_gap_min", "REAL")
+        _ensure_column(conn, "watch_workouts", "hr_quality", "TEXT")
+
 
 def get_ingested_file(conn: sqlite3.Connection, file_key: str) -> sqlite3.Row | None:
     return conn.execute(
@@ -373,10 +385,12 @@ def upsert_watch_workouts(conn: sqlite3.Connection, rows: Iterable[dict[str, Any
     sql = """
     INSERT INTO watch_workouts (
         external_id, date, start_time, activity_type, duration_min,
-        active_kcal, hr_avg, hr_min, hr_max, temp_c, humidity_pct, timezone, indoor
+        active_kcal, hr_avg, hr_min, hr_max, temp_c, humidity_pct, timezone, indoor,
+        hr_sample_count, hr_start_delay_min, hr_coverage_pct, hr_max_gap_min, hr_quality
     ) VALUES (
         :external_id, :date, :start_time, :activity_type, :duration_min,
-        :active_kcal, :hr_avg, :hr_min, :hr_max, :temp_c, :humidity_pct, :timezone, :indoor
+        :active_kcal, :hr_avg, :hr_min, :hr_max, :temp_c, :humidity_pct, :timezone, :indoor,
+        :hr_sample_count, :hr_start_delay_min, :hr_coverage_pct, :hr_max_gap_min, :hr_quality
     )
     ON CONFLICT(external_id) DO UPDATE SET
         date = excluded.date,
@@ -390,9 +404,24 @@ def upsert_watch_workouts(conn: sqlite3.Connection, rows: Iterable[dict[str, Any
         temp_c = excluded.temp_c,
         humidity_pct = excluded.humidity_pct,
         timezone = excluded.timezone,
-        indoor = excluded.indoor
+        indoor = excluded.indoor,
+        hr_sample_count = COALESCE(excluded.hr_sample_count, watch_workouts.hr_sample_count),
+        hr_start_delay_min = COALESCE(excluded.hr_start_delay_min, watch_workouts.hr_start_delay_min),
+        hr_coverage_pct = COALESCE(excluded.hr_coverage_pct, watch_workouts.hr_coverage_pct),
+        hr_max_gap_min = COALESCE(excluded.hr_max_gap_min, watch_workouts.hr_max_gap_min),
+        hr_quality = COALESCE(excluded.hr_quality, watch_workouts.hr_quality)
     """
-    batch = list(rows)
+    batch = [
+        {
+            "hr_sample_count": None,
+            "hr_start_delay_min": None,
+            "hr_coverage_pct": None,
+            "hr_max_gap_min": None,
+            "hr_quality": None,
+            **r,
+        }
+        for r in rows
+    ]
     if not batch:
         return 0
     conn.executemany(sql, batch)
@@ -820,3 +849,59 @@ def upsert_daily_checkins(
             )
             count += 1
     return count
+
+
+def cleanup_template_weeknotes_and_duplicate_memory(conn: sqlite3.Connection) -> dict[str, int]:
+    """Remove phantom template weeknotes, stale false-completion plan wording, and duplicate memory rules."""
+    import re
+
+    cur_del = conn.execute(
+        """
+        DELETE FROM climbing_sessions
+        WHERE external_id LIKE 'notes-%-weeknote'
+          AND raw_notes LIKE '%## 20%'
+          AND (raw_notes LIKE '%Flags:%' OR raw_notes LIKE '%Tendon:%' OR raw_notes LIKE '%Limiter:%')
+        """
+    )
+    weeknotes_removed = cur_del.rowcount
+
+    cur_prog = conn.execute(
+        """
+        UPDATE program_sessions
+        SET prescription_summary = 'Planned Tuesday anchor: 3x4 finger pickups at 32.5kg (10mm Half Crimp, 3s hold, 3m rest) plus aerobic volume. Avoid stacking Double Laps onto Tuesday moving forward.'
+        WHERE id = 'prog-wk2651-tuesday'
+          AND prescription_summary LIKE 'Completed Tuesday anchor: 3x4 finger pickups%'
+        """
+    )
+    program_fixed = cur_prog.rowcount
+
+    rule_re = re.compile(r"\((R\d+[^)]*)\)")
+    seen_exact: set[tuple[str, str]] = set()
+    seen_rule_codes: set[tuple[str, str]] = set()
+    dup_ids: list[int] = []
+
+    for row in conn.execute(
+        "SELECT id, category, content FROM coach_memory WHERE active = 1 ORDER BY id ASC"
+    ).fetchall():
+        cat = str(row["category"] or "").strip().lower()
+        content = str(row["content"] or "").strip()
+        norm_key = (cat, re.sub(r"\s+", " ", content.lower()))
+        m = rule_re.search(content)
+        rule_key = (cat, m.group(1).strip().upper()) if (cat == "rule" and m) else None
+
+        if norm_key in seen_exact or (rule_key and rule_key in seen_rule_codes):
+            dup_ids.append(int(row["id"]))
+        else:
+            seen_exact.add(norm_key)
+            if rule_key:
+                seen_rule_codes.add(rule_key)
+
+    if dup_ids:
+        placeholders = ",".join("?" for _ in dup_ids)
+        conn.execute(f"UPDATE coach_memory SET active = 0 WHERE id IN ({placeholders})", dup_ids)
+
+    return {
+        "weeknotes_removed": weeknotes_removed,
+        "program_fixed": program_fixed,
+        "memory_deduped": len(dup_ids),
+    }

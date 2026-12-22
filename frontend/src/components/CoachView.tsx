@@ -457,7 +457,7 @@ export const CoachView: React.FC<CoachViewProps> = ({
             <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
               1. Choose Your Subscription Model
             </div>
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
               {(status?.models || []).map((m) => (
                 <button
                   key={m.id}
@@ -477,7 +477,6 @@ export const CoachView: React.FC<CoachViewProps> = ({
                     )}
                   </div>
                   <div className="mt-1 text-[11px] text-slate-400">{m.description}</div>
-                  <div className="mt-1.5 font-mono text-[10px] text-slate-500">{m.cli_model}</div>
                 </button>
               ))}
             </div>
@@ -502,6 +501,18 @@ export const CoachView: React.FC<CoachViewProps> = ({
                 </button>
               ))}
             </div>
+            {onGoToProgram && (
+              <div className="mt-2.5 flex items-center justify-between rounded-xl border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200">
+                <span>Planning an outdoor trip or traveling with limited gym gear?</span>
+                <button
+                  type="button"
+                  onClick={onGoToProgram}
+                  className="font-semibold text-amber-300 underline decoration-amber-400/50 underline-offset-2 hover:text-white"
+                >
+                  Open Traveling Mode &amp; Climbing Holiday →
+                </button>
+              </div>
+            )}
           </div>
 
           <div>
