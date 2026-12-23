@@ -230,6 +230,42 @@ function buildPlanMatch(
   };
 }
 
+const PE_DRILLS = new Set([
+  'double_laps',
+  'spray_circuit',
+  'routes_2x4',
+  'boulder_4x4_bible',
+  'boulder_4x4_horst',
+  'foot_on_campus',
+  'linked_boulder_circuit',
+]);
+
+const HYPERTROPHY_FINGER_PROTOCOLS = new Set([
+  'dynamic_finger_curls',
+  'density_hangs',
+  'repeaters_7_3',
+]);
+
+function countFailedSets(c: OfflineClimbingEntry, isPe = false, rpe = 0, pump = 0): number {
+  const alwaysFail = ['fell', 'fail', '3/4', '2/4', '1/4', '0/4', 'too tired', 'exhaust'];
+  const failTerms = isPe && (rpe >= 8 || pump >= 8) ? [...alwaysFail, 'hung', 'took'] : alwaysFail;
+  if (Array.isArray(c.set_logs) && c.set_logs.length > 0) {
+    let count = 0;
+    for (const s of c.set_logs) {
+      const blob = `${s.outcome || ''} ${s.comment || ''} ${s.grade || ''}`.toLowerCase();
+      if (failTerms.some((t) => blob.includes(t))) count += 1;
+    }
+    return Math.min(10, count);
+  }
+  const blob = `${c.grades_summary || ''} ${c.notes || ''}`.toLowerCase();
+  let count = 0;
+  for (const t of ['fell early', 'fell lap', 'too tired', 'failed']) {
+    const parts = blob.split(t);
+    count += Math.max(0, parts.length - 1);
+  }
+  return Math.min(10, count);
+}
+
 export function computeClientDailyBattery(input: {
   healthByDate: Record<string, DailyHealthRow>;
   entries: OfflineEntry[];
@@ -286,6 +322,8 @@ export function computeClientDailyBattery(input: {
   let fingerFatigue = 6;
   let prevDate: string | null = null;
   let prevEveningBattery: number | null = null;
+  let prevSysExertionDrain = 0;
+  let prevOverloadLabel: string | null = null;
   const recentWatchSys: number[] = [];
   const peDatesHist: string[] = [];
   const ratedFeelEvents: Array<{ date: string; feel: number }> = [];
@@ -342,15 +380,19 @@ export function computeClientDailyBattery(input: {
 
     // If we have a synced Mac snapshot for this day and no newer local check-in/workouts on that date, anchor fatigue smoothly
     if (snap && !ck && cRows.length === 0 && fRows.length === 0) {
-      forearmFatigue = clamp(100 - snap.forearm, 0, 88);
-      fingerFatigue = clamp(100 - snap.finger, 0, 85);
+      forearmFatigue = clamp(100 - snap.forearm, 0, 100);
+      fingerFatigue = clamp(100 - snap.finger, 0, 100);
     } else {
       const sleepMult = sScore >= 82 ? 1.08 : sScore >= 60 ? 1.0 : 0.84;
-      const tauF = forearmFatigue > 45 ? 2.35 : 2.0;
-      const tauN = 2.15;
+      const tauF = forearmFatigue > 65 ? 2.55 : forearmFatigue > 45 ? 2.35 : 2.0;
+      const tauN = fingerFatigue > 65 ? 2.35 : 2.15;
       forearmFatigue *= Math.exp((-dtDays * sleepMult) / tauF);
       fingerFatigue *= Math.exp((-dtDays * sleepMult) / tauN);
     }
+
+    const cnsCarryover =
+      dtDays === 1 && prevSysExertionDrain >= 14 ? Math.round(0.22 * prevSysExertionDrain) : 0;
+    const sMorning = Math.round(clamp(sScore - cnsCarryover, 18, 100));
 
     const recentRated = ratedFeelEvents.filter((ev) => {
       const diff = daysBetweenIso(ev.date, dStr);
@@ -364,15 +406,20 @@ export function computeClientDailyBattery(input: {
     const fcModF = forearmFeeling === 'sore' ? -12 : forearmFeeling === 'fresh' ? 5 : 0;
     const fcModN = forearmFeeling === 'sore' ? -9 : forearmFeeling === 'fresh' ? 4 : 0;
 
-    const fMorning = Math.round(clamp(100 - forearmFatigue - feelPenF + fcModF, 12, 100));
-    const nMorning = Math.round(clamp(100 - fingerFatigue - feelPenN + fcModN, 15, 100));
-    const morningBattery = bottleneckScore(sScore, fMorning, nMorning);
+    const fMorning = Math.round(clamp(100 - forearmFatigue - feelPenF + fcModF, 8, 100));
+    const nMorning = Math.round(clamp(100 - fingerFatigue - feelPenN + fcModN, 10, 100));
+    const morningBattery = bottleneckScore(sMorning, fMorning, nMorning);
     const overnightRecharge =
       prevEveningBattery !== null ? Math.max(0, morningBattery - prevEveningBattery) : 0;
 
     let dayFDrain = 0;
     let dayNDrain = 0;
     let dayPeSeen = false;
+    let hardClimbCount = 0;
+    let hardFingerCount = 0;
+    let hasHighRirFinger = false;
+    let hasVolumeOrStr = false;
+    let dayFailedSets = 0;
     const recent3dPe = peDatesHist.filter((pd) => {
       const diff = daysBetweenIso(pd, dStr);
       return diff >= 1 && diff <= 3;
@@ -384,32 +431,40 @@ export function computeClientDailyBattery(input: {
         dayNDrain += 1;
         continue;
       }
-      const dur = clamp(c.duration_min || c.arc_minutes || (c.session_type === 'Strength' ? 45 : 65), 15, 180);
+      hardClimbCount += 1;
+      const wallLow = (c.wall_angle || '').toLowerCase();
+      const steepMult = wallLow.includes('steep') || wallLow.includes('overhang') || wallLow.includes('30') ? 1.2 : 1.0;
+      const setsCnt = c.sets_count || 0;
+      const durRaw = clamp(c.duration_min || c.arc_minutes || (c.session_type === 'Strength' ? 45 : 65), 15, 180);
       const rpe = clamp(c.rpe || 6.5, 2, 10);
       const pump = clamp(c.peak_pump || 4, 1, 10);
-      const srpe = dur * rpe;
+      const isPe = c.session_type === 'Power Endurance' || PE_DRILLS.has(c.drill_type);
+      const failedSets = countFailedSets(c, isPe, rpe, pump);
+      dayFailedSets += failedSets;
+      const effDur = isPe && setsCnt > 0 ? Math.max(durRaw, Math.min(150, setsCnt * 15)) : durRaw;
+      const srpe = effDur * rpe;
       const pumpMult =
         0.65 + 0.08 * pump + (pump >= 8 ? 0.28 : 0) + (pump >= 9.5 ? 0.2 : 0);
-      const isPe =
-        c.session_type === 'Power Endurance' ||
-        ['double_laps', 'spray_circuit', 'routes_2x4'].includes(c.drill_type);
       if (isPe) dayPeSeen = true;
+      else if (c.session_type === 'Strength' || srpe >= 300 || effDur >= 60) hasVolumeOrStr = true;
       const pillarF = isPe
-        ? 1.2
+        ? 1.22
         : c.session_type === 'Strength'
-        ? 0.82
+        ? 0.85
         : pump <= 4.5
         ? 0.72
-        : 0.95;
-      const failPen = c.session_ending === 'Fell / Exhausted' || rpe >= 9.5 || pump >= 9.5 ? 6 : 0;
+        : 0.96;
+      const exhausted = c.session_ending === 'Fell / Exhausted' || rpe >= 9.5 || pump >= 9.5;
+      const failPenF = exhausted || failedSets >= 2 ? 10 + Math.min(8, failedSets * 2.5) : failedSets === 1 ? 4 : 0;
+      const failPenN = exhausted || failedSets >= 2 ? 6 + Math.min(6, failedSets * 1.5) : failedSets === 1 ? 2.5 : 0;
       const peStackMult = isPe && recent3dPe >= 1 ? 1.25 : 1;
-      let cFImp = clamp((18 * (srpe / 600) * pumpMult * pillarF + failPen) * peStackMult, 6, 52);
+      let cFImp = clamp((18 * (srpe / 600) * pumpMult * pillarF + failPenF) * peStackMult, 6, 62);
       let cNImp =
         c.session_type === 'Strength'
-          ? clamp(20 * (rpe / 8), 12, 30)
+          ? clamp(20 * (rpe / 8) * steepMult + failPenN * 0.5, 12, 32)
           : isPe
-          ? clamp(10 * (rpe / 8), 6, 15)
-          : 4.5;
+          ? clamp(13.5 * (rpe / 8) * steepMult + failPenN, 8, 26)
+          : clamp(5 + 8 * (srpe / 600) * steepMult, 4.5, 18);
       ratedFeelEvents.push({ date: dStr, feel: c.feeling_strong });
       if (c.feeling_strong <= 2) {
         cFImp += 6;
@@ -422,39 +477,96 @@ export function computeClientDailyBattery(input: {
     if (dayPeSeen) peDatesHist.push(dStr);
 
     for (const f of fRows) {
+      if (f.protocol_type === 'submax_tendon_pulls') {
+        dayFDrain += 2;
+        dayNDrain += 4;
+        continue;
+      }
+      hardFingerCount += 1;
       const vol = clamp((f.sets * f.reps) / 12, 0.35, 1.6);
       const rirs = [f.rir_left, f.rir_right].filter((v): v is number => v !== null && v !== undefined);
       const minRir = rirs.length > 0 ? Math.min(...rirs) : 1.5;
-      const rirMult = minRir <= 0.5 ? 1.42 : minRir <= 1 ? 1.2 : minRir <= 2 ? 0.92 : 0.68;
-      const edgeMult = f.edge_mm <= 8 ? 1.12 : f.edge_mm <= 12 ? 1 : 0.85;
-      let fNImp = clamp(18 * vol * rirMult * edgeMult, 5, 36);
-      const fFImp = clamp(0.28 * fNImp, 2, 10);
+      if (minRir <= 1) hasHighRirFinger = true;
+      const rirMult = minRir <= 0.5 ? 1.42 : minRir <= 1 ? 1.22 : minRir <= 2 ? 0.92 : 0.68;
+      const edgeMult = f.edge_mm > 0 && f.edge_mm <= 8 ? 1.12 : f.edge_mm <= 12 ? 1 : 0.88;
+      const baseImp = 21 * vol * rirMult * edgeMult;
+      let fNImp: number;
+      let fFImp: number;
+      if (HYPERTROPHY_FINGER_PROTOCOLS.has(f.protocol_type)) {
+        fFImp = clamp(0.85 * baseImp, 8, 28);
+        fNImp = clamp(0.6 * baseImp, 6, 22);
+      } else {
+        fNImp = clamp(baseImp, 6, 38);
+        fFImp = clamp(0.32 * fNImp, 3, 12);
+      }
       ratedFeelEvents.push({ date: dStr, feel: f.feeling_strong });
       if (f.feeling_strong <= 2) fNImp += 4;
       dayFDrain += fFImp;
       dayNDrain += fNImp;
     }
 
-    forearmFatigue = Math.min(88, forearmFatigue + dayFDrain);
-    fingerFatigue = Math.min(85, fingerFatigue + dayNDrain);
+    let compoundOverload = false;
+    let overloadLabel: string | null = null;
+    if (hardFingerCount >= 1 && hardClimbCount >= 2) {
+      compoundOverload = true;
+      dayFDrain = dayFDrain * 1.32 + 8;
+      dayNDrain = dayNDrain * 1.25 + 6;
+      overloadLabel = 'Triple Stack Overload (Finger + Volume + Climbing PE)';
+    } else if (hardClimbCount >= 2 && (hasVolumeOrStr || dayPeSeen)) {
+      compoundOverload = true;
+      dayFDrain = dayFDrain * 1.25 + 6;
+      dayNDrain = dayNDrain * 1.2 + 5;
+      overloadLabel = 'Stacked Climbing Overload (Multi-Block Session)';
+    } else if (hardFingerCount >= 1 && hasHighRirFinger && (dayPeSeen || dayFailedSets >= 2)) {
+      compoundOverload = true;
+      dayFDrain = dayFDrain * 1.2 + 5;
+      dayNDrain = dayNDrain * 1.18 + 5;
+      overloadLabel = 'High-Load Finger (RIR≤1) + Power Endurance Overload';
+    }
 
-    const fEvening = Math.round(clamp(100 - forearmFatigue - feelPenF + fcModF, 12, 100));
-    const nEvening = Math.round(clamp(100 - fingerFatigue - feelPenN + fcModN, 15, 100));
-    const eveningBattery = bottleneckScore(sScore, fEvening, nEvening);
     const hasWorkout = cRows.length > 0 || fRows.length > 0;
+    const dayTotalStrain = dayFDrain + 0.8 * dayNDrain;
+    let sysExertionDrain = 0;
+    if (hasWorkout) {
+      if (dayTotalStrain <= 48 && !compoundOverload) {
+        sysExertionDrain = clamp((dayTotalStrain - 18) * 0.25, 0, 7);
+      } else {
+        sysExertionDrain = clamp(
+          7 + Math.max(0, dayTotalStrain - 48) * 0.35 + (compoundOverload ? 6 : 0) + (dayFailedSets >= 2 ? 4 : 0),
+          8,
+          32
+        );
+      }
+    }
+
+    forearmFatigue = Math.min(100, forearmFatigue + dayFDrain);
+    fingerFatigue = Math.min(100, fingerFatigue + dayNDrain);
+
+    const fEvening = Math.round(clamp(100 - forearmFatigue - feelPenF + fcModF, 8, 100));
+    const nEvening = Math.round(clamp(100 - fingerFatigue - feelPenN + fcModN, 10, 100));
+    const sEvening = Math.round(clamp(sMorning - sysExertionDrain, 18, 100));
+    const eveningBattery = bottleneckScore(sEvening, fEvening, nEvening);
     const workoutDrain = hasWorkout ? Math.max(0, morningBattery - eveningBattery) : 0;
 
     const displayScore = dStr === targetDate && hasWorkout ? eveningBattery : morningBattery;
+    const displayS = dStr === targetDate && hasWorkout ? sEvening : sMorning;
     const displayF = dStr === targetDate && hasWorkout ? fEvening : fMorning;
     const displayN = dStr === targetDate && hasWorkout ? nEvening : nMorning;
     const z = batteryZone(displayScore);
     const ver = evaluateVerification(hasWatch, watchSysRaw, sleepFeeling, forearmFeeling);
 
     const ranked = [
-      { key: 'systemic' as const, label: 'Autonomic & Sleep', val: sScore },
+      { key: 'systemic' as const, label: 'Autonomic & Sleep', val: displayS },
       { key: 'forearm' as const, label: 'Forearm & Pump', val: displayF },
       { key: 'finger' as const, label: 'Finger & Power', val: displayN },
     ].sort((a, b) => a.val - b.val);
+
+    const activeOverloadNote =
+      dStr === targetDate && hasWorkout
+        ? overloadLabel
+        : dtDays === 1 && cnsCarryover > 0 && prevOverloadLabel
+        ? `Recovering from yesterday: ${prevOverloadLabel}`
+        : overloadLabel;
 
     points.push({
       date: dStr,
@@ -463,9 +575,13 @@ export function computeClientDailyBattery(input: {
       evening_score: eveningBattery,
       overnight_recharge_pct: overnightRecharge,
       workout_drain_pct: workoutDrain,
-      systemic: sScore,
+      systemic: displayS,
       forearm: displayF,
       finger: displayN,
+      compound_overload: compoundOverload,
+      overload_label: activeOverloadNote,
+      sys_exertion_drain: Number(sysExertionDrain.toFixed(1)),
+      cns_carryover: cnsCarryover,
       zone: z.zone,
       zone_label: z.zone_label,
       zone_color: z.zone_color,
@@ -486,6 +602,8 @@ export function computeClientDailyBattery(input: {
 
     prevDate = dStr;
     prevEveningBattery = eveningBattery;
+    prevSysExertionDrain = sysExertionDrain;
+    prevOverloadLabel = overloadLabel;
   }
 
   const todayPt = points[points.length - 1];

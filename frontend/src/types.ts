@@ -84,6 +84,10 @@ export interface DailyBatteryDayPoint {
   systemic: number;
   forearm: number;
   finger: number;
+  compound_overload?: boolean;
+  overload_label?: string | null;
+  sys_exertion_drain?: number;
+  cns_carryover?: number;
   zone: 'peak' | 'ready' | 'moderate' | 'recharge';
   zone_label: string;
   zone_color: 'green' | 'emerald' | 'amber' | 'red';
@@ -320,6 +324,8 @@ export interface ClimbingHolidayConfig {
   location: string;
   start_date: string;
   end_date: string;
+  climbing_rhythm?: 'two_on_one_off' | 'every_day_light' | 'one_on_one_off' | 'ai_paces';
+  stay_days?: number | null;
   effective_climbing_days: number;
   jetlag_on_arrival: boolean;
   target_onsight_grade: string;
@@ -433,6 +439,7 @@ export interface ProgramPayload {
   jetlag_status?: JetLagStatus;
   finger_priority?: FingerPriorityStatus;
   travel_swaps_by_session?: Record<string, TravelSwapOption[]>;
+  climbing_holiday?: ClimbingHolidayConfig;
 }
 
 export interface AdaptPreview {
@@ -581,6 +588,8 @@ export interface DashboardPayload {
   travel_mode?: TravelModeConfig;
   jetlag_status?: JetLagStatus;
   finger_priority?: FingerPriorityStatus;
+  travel_swaps_by_session?: Record<string, TravelSwapOption[]>;
+  climbing_holiday?: ClimbingHolidayConfig;
   health: {
     series: DailyHealthRow[];
     latest: DailyHealthRow | null;

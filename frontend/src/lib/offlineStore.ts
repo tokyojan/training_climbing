@@ -1,4 +1,5 @@
 import type {
+  ClimbingHolidayConfig,
   ClimbingSetLog,
   DailyBatteryPayload,
   DailyCheckinRow,
@@ -10,10 +11,12 @@ import type {
 
 export interface OfflineFingerEntry {
   id: string;
+  session_group_id?: string;
   type: 'finger';
   date: string;
   week_code: string;
   protocol_type: string;
+  implement?: 'block' | 'hangboard';
   grip_type: 'half crimp' | 'open hand' | '3-finger drag' | 'full crimp';
   edge_mm: number;
   sets: number;
@@ -38,6 +41,7 @@ export interface OfflineFingerEntry {
 
 export interface OfflineClimbingEntry {
   id: string;
+  session_group_id?: string;
   type: 'climbing';
   date: string;
   week_code: string;
@@ -97,7 +101,32 @@ export interface OfflineDailyCheckin {
   synced?: boolean;
 }
 const OFFLINE_MANUAL_HEALTH_KEY = 'climblog_manual_health_v1';
+const OFFLINE_HOLIDAY_KEY = 'climblog_holiday_config_v1';
 const LAST_VENUE_KEY = 'climblog_last_venues_v1';
+
+export function loadHolidayConfig(): ClimbingHolidayConfig | null {
+  try {
+    const raw = localStorage.getItem(OFFLINE_HOLIDAY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as ClimbingHolidayConfig) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveHolidayConfig(cfg: ClimbingHolidayConfig | null): void {
+  try {
+    if (!cfg) {
+      localStorage.removeItem(OFFLINE_HOLIDAY_KEY);
+      return;
+    }
+    localStorage.setItem(OFFLINE_HOLIDAY_KEY, JSON.stringify(cfg));
+    void idbSet(OFFLINE_HOLIDAY_KEY, cfg);
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export interface ManualHealthRecord extends DailyHealthRow {
   synced?: boolean;

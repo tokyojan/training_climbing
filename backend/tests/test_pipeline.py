@@ -582,7 +582,14 @@ def test_fastapi_v3_endpoints_and_plain_english_catalog() -> None:
         cat = r_cat.json()
         cat_str = json.dumps(cat).lower()
         assert "bout" not in cat_str, "Plain-English catalog should not use 'bout'"
-        assert len(cat["finger_exercises"]) >= 8
+        assert len(cat["finger_exercises"]) == 6
+        tendon_ex = [x for x in cat["finger_exercises"] if x["category"] == "tendon_neural"]
+        muscle_ex = [x for x in cat["finger_exercises"] if x["category"] == "muscle_hypertrophy"]
+        assert len(tendon_ex) == 3
+        assert len(muscle_ex) == 3
+        for item in cat["finger_exercises"]:
+            assert "quick_spec" in item
+            assert all(k in item["quick_spec"] for k in ("target_load", "dose", "warmup"))
         for stype in ("Endurance", "Power Endurance", "Strength"):
             for item in cat["methods_by_type"][stype]:
                 assert "details" in item and len(item["details"]["stepByStep"]) >= 2
@@ -727,7 +734,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v12" in docs_sw
+    assert "climblog-pwa-v13" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html
@@ -1349,3 +1356,154 @@ def test_conditioning_jetlag_finger_priority_travel_and_holiday(tmp_path: Path) 
         pr_after = compute_training_priorities_and_travel(conn, ref_date="2026-12-10", program_sessions=sample_ps)
         assert pr_after["finger_priority"]["status"] == "on_track"
         assert pr_after["finger_priority"]["effective_days_since"] == 1
+
+
+def test_date_sanitization_holiday_macro_plan_elite_finger_and_session_batch_overload(tmp_path: Path) -> None:
+    from app.ai_coach import apply_holiday_macro_plan, build_holiday_macro_plan_preview
+    from app.analytics import (
+        _resolve_goal_target,
+        _sanitize_iso_date,
+        compute_daily_battery,
+        enrich_finger_sessions,
+        get_travel_mode_config,
+        save_climbing_holiday_config,
+        save_travel_mode_config,
+    )
+    from app.db import db_session, init_db, upsert_daily_health, upsert_finger_sessions
+    from datetime import date
+
+    assert _sanitize_iso_date("0026-01-08") is None
+    assert _sanitize_iso_date("2026-12-22") == "2026-12-22"
+    assert _sanitize_iso_date("") is None
+
+    db_file = tmp_path / "macro_batch.db"
+    init_db(db_file)
+
+    with db_session(db_file) as conn:
+        # Travel mode rejects intermediate year 0026
+        save_travel_mode_config(conn, {"enabled": True, "international_arrival_date": "0026-01-08"})
+        assert get_travel_mode_config(conn)["international_arrival_date"] is None
+
+        # Holiday Mode dynamically drives _resolve_goal_target, coach_memory, and macro plan rebuild
+        h_cfg = save_climbing_holiday_config(
+            conn,
+            {
+                "location": "Siurana, Spain",
+                "start_date": "2027-02-08",
+                "end_date": "2027-02-14",
+                "climbing_rhythm": "two_on_one_off",
+                "target_onsight_grade": "6a+–6b+",
+                "target_redpoint_grade": "6c–7a",
+                "route_styles": ["Vertical / Technical Edges", "Bouldery Cruxes"],
+                "has_portable_block": True,
+            },
+        )
+        assert h_cfg["stay_days"] == 7
+        assert h_cfg["effective_climbing_days"] == 5
+
+        target = _resolve_goal_target(conn, date(2026, 12, 23))
+        assert target["goal_date"] == "2027-02-08"
+        assert target["goal_source"] == "climbing_holiday"
+        assert "Siurana" in target["goal_label"]
+
+        mem_goals = conn.execute("SELECT content FROM coach_memory WHERE category = 'goal' AND active = 1").fetchall()
+        assert len(mem_goals) == 1 and "Siurana" in mem_goals[0]["content"]
+
+        preview = build_holiday_macro_plan_preview(conn, h_cfg, ref_date=date(2026, 12, 23))
+        phases = [w["phase_label"] for w in preview["proposed_weeks"]]
+        assert "Peaking Taper" in phases
+        assert phases[-1] == "Goal Performance Trip"
+
+        res = apply_holiday_macro_plan(conn, h_cfg, proposed_weeks=preview["proposed_weeks"], ref_date=date(2026, 12, 23))
+        assert res["applied_weeks"] >= 5
+
+        # Undo restores prior state
+        rev_cnt = conn.execute("SELECT COUNT(*) FROM program_revisions").fetchone()[0]
+        assert rev_cnt == 1
+
+        def _hrow(d: str, slp: float, sc: float, hrv: float, rhr: float, bw: float = 70.0) -> dict[str, Any]:
+            return {
+                "date": d,
+                "sleep_total_min": slp,
+                "sleep_deep_min": 75.0,
+                "sleep_rem_min": 95.0,
+                "sleep_core_min": max(0.0, slp - 170.0),
+                "sleep_awake_min": 10.0,
+                "sleep_score": sc,
+                "sleep_source": "Watch",
+                "bedtime_local": "23:00",
+                "wake_local": "07:00",
+                "timezone": "UTC",
+                "hrv_ms": hrv,
+                "hrv_overnight_ms": hrv,
+                "rhr_bpm": rhr,
+                "resp_rate": 14.0,
+                "body_mass_kg": bw,
+                "body_fat_pct": None,
+                "lean_mass_kg": None,
+            }
+
+        # Elite finger protocols compute effective_load_kg and pct_bw cleanly
+        upsert_daily_health(conn, [_hrow("2026-12-22", 465.0, 90.0, 50.0, 62.0)])
+        f_rows, _ = parse_pwa_payload(
+            [
+                {"id": "f-curls", "type": "finger", "date": "2026-12-22", "protocol_type": "dynamic_finger_curls", "edge_mm": 0, "sets": 3, "reps": 10, "weight_kg": 21.0, "hold_sec": 3, "rest_sec": 120},
+                {"id": "f-dens", "type": "finger", "date": "2026-12-22", "protocol_type": "density_hangs", "edge_mm": 20, "sets": 3, "reps": 1, "weight_kg": 0.0, "hold_sec": 30, "rest_sec": 180},
+                {"id": "f-sub", "type": "finger", "date": "2026-12-22", "protocol_type": "submax_tendon_pulls", "edge_mm": 20, "sets": 10, "reps": 1, "weight_kg": 14.0, "hold_sec": 10, "rest_sec": 50},
+                {"id": "f-rep-b", "type": "finger", "date": "2026-12-22", "protocol_type": "repeaters_7_3", "implement": "block", "edge_mm": 20, "sets": 4, "reps": 6, "weight_kg": 21.0, "hold_sec": 7, "rest_sec": 180},
+                {"id": "f-rep-h", "type": "finger", "date": "2026-12-22", "protocol_type": "repeaters_7_3", "implement": "hangboard", "edge_mm": 20, "sets": 4, "reps": 6, "weight_kg": 7.0, "hold_sec": 7, "rest_sec": 180},
+            ]
+        )
+        upsert_finger_sessions(conn, f_rows)
+        enriched = {r["external_id"]: r for r in enrich_finger_sessions(conn)}
+        assert enriched["pwa-f-curls"]["effective_load_kg"] == 21.0
+        assert enriched["pwa-f-curls"]["pct_bw"] == 30.0
+        assert enriched["pwa-f-dens"]["effective_load_kg"] == 70.0
+        assert enriched["pwa-f-dens"]["pct_bw"] == 100.0
+        assert enriched["pwa-f-sub"]["effective_load_kg"] == 14.0
+        assert enriched["pwa-f-rep-b"]["effective_load_kg"] == 21.0
+        assert enriched["pwa-f-rep-h"]["effective_load_kg"] == 77.0
+
+        # In-place edit preserves existing external_id (no double pwa-pwa- prefix)
+        f_edit, _ = parse_pwa_payload(
+            [{"id": "pwa-f-curls", "type": "finger", "date": "2026-12-22", "protocol_type": "dynamic_finger_curls", "edge_mm": 0, "sets": 4, "reps": 10, "weight_kg": 22.5, "hold_sec": 3, "rest_sec": 120}]
+        )
+        assert f_edit[0]["external_id"] == "pwa-f-curls"
+
+        # Compound overload penalty test on isolated DB
+        db_ol = tmp_path / "overload.db"
+        init_db(db_ol)
+    with db_session(db_ol) as conn:
+        upsert_daily_health(
+            conn,
+            [
+                _hrow("2026-12-21", 450.0, 88.0, 48.0, 62.0),
+                _hrow("2026-12-22", 480.0, 95.0, 52.0, 60.0),
+                _hrow("2026-12-23", 460.0, 90.0, 49.0, 61.0),
+            ],
+        )
+        f_ol, c_ol = parse_pwa_payload(
+            [
+                {"id": "f-ol", "type": "finger", "date": "2026-12-22", "protocol_type": "pickup_block", "edge_mm": 8, "sets": 4, "reps": 4, "weight_kg": 30.0, "hold_sec": 3, "rest_sec": 300, "rir_left": 1, "rir_right": 1, "feeling_strong": 3},
+                {"id": "c-ol", "type": "climbing", "date": "2026-12-22", "session_type": "Power Endurance", "drill_type": "boulder_4x4_bible", "rope_mode": "Spray Wall", "wall_angle": "Steep (30°+)", "duration_min": 60, "sets_count": 5, "rpe": 8, "peak_pump": 7, "feeling_strong": 3, "set_logs": [
+                    {"set_num": 1, "grade": "V2", "outcome": "4/4 Clean", "comment": ""},
+                    {"set_num": 2, "grade": "V2", "outcome": "4/4 Clean", "comment": ""},
+                    {"set_num": 3, "grade": "V3", "outcome": "Fell Early", "comment": ""},
+                    {"set_num": 4, "grade": "V2", "outcome": "3/4 Reps", "comment": ""},
+                    {"set_num": 5, "grade": "V2", "outcome": "Fell Early", "comment": "too tired to continue"},
+                ]},
+            ]
+        )
+        upsert_finger_sessions(conn, f_ol)
+        upsert_climbing_sessions(conn, c_ol)
+        bat = compute_daily_battery(conn, target_date="2026-12-22")
+        pt22 = bat["by_date"]["2026-12-22"]
+        pt23 = bat["by_date"]["2026-12-23"]
+        assert pt22["compound_overload"] is True
+        assert pt22["evening_score"] <= 36
+        assert 40 <= pt23["morning_score"] <= 58
+
+    # Verify /api/session-batch endpoint updates existing external_id in place
+    with TestClient(app) as client:
+        r_bad = client.post("/api/session-batch", json={"entries": []})
+        assert r_bad.status_code == 400

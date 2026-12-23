@@ -203,6 +203,13 @@ def _parse_sleep_ok(val: Any) -> int | None:
     return None
 
 
+def _resolve_pwa_external_id(entry_id: str) -> str:
+    clean = str(entry_id or "").strip()
+    if clean.startswith(("pwa-", "notes-", "finger-", "web-")):
+        return clean
+    return f"pwa-{clean}"
+
+
 def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Convert exported PWA JSON payload into (finger_rows, climbing_rows)."""
     entries: list[dict[str, Any]]
@@ -234,10 +241,15 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
 
         if entry_type == "finger":
             notes = _format_structured_finger_notes(item)
+            impl = str(item.get("implement") or "").strip().lower()
+            if impl == "block" and "[block]" not in notes.lower():
+                notes = f"[block] {notes}".strip()
+            elif impl == "hangboard" and "[hangboard]" not in notes.lower():
+                notes = f"[hangboard] {notes}".strip()
             fs = _opt_int(item.get("feeling_strong"))
             finger_rows.append(
                 {
-                    "external_id": f"pwa-{entry_id}",
+                    "external_id": _resolve_pwa_external_id(entry_id),
                     "date": sess_date,
                     "week_code": wk_code,
                     "source": "iphone_pwa",
@@ -291,7 +303,7 @@ def parse_pwa_payload(payload: dict[str, Any] | list[dict[str, Any]]) -> tuple[l
             fs = _opt_int(item.get("feeling_strong"))
             climbing_rows.append(
                 {
-                    "external_id": f"pwa-{entry_id}",
+                    "external_id": _resolve_pwa_external_id(entry_id),
                     "date": sess_date,
                     "week_code": wk_code,
                     "weekday": _weekday_name(sess_date),
@@ -496,59 +508,63 @@ def filter_out_tombstoned_pwa_rows(
     filtered_entries = [
         item
         for item in entries
-        if (
-            (
-                str(item.get("id") or "").strip()
-                if str(item.get("id") or "").strip().startswith("pwa-")
-                else f"pwa-{str(item.get('id') or '').strip()}"
-            )
-            not in blocked
-        )
+        if _resolve_pwa_external_id(str(item.get("id") or "")) not in blocked
     ]
     return filtered_f, filtered_c, filtered_entries
 
 
 def mark_matching_program_sessions(conn: sqlite3.Connection, entries: list[dict[str, Any]]) -> None:
-    """Update program_sessions status when a climbing/finger session is logged for that date."""
+    """Update program_sessions status when single or multi-block climbing/finger sessions are logged."""
+    by_date: dict[str, list[dict[str, Any]]] = {}
     for item in entries:
         sess_date = str(item.get("date") or "")[:10]
-        if not sess_date:
-            continue
-        entry_type = str(item.get("type") or "")
-        adherence = str(item.get("adherence_status") or "planned").strip().lower()
-        logged_stype = str(item.get("session_type") or "").strip().lower()
-        explicit_modified = adherence in ("modified", "changed")
+        if sess_date:
+            by_date.setdefault(sess_date, []).append(item)
 
+    for sess_date, day_entries in by_date.items():
         prog_rows = conn.execute(
             "SELECT id, session_type, include_finger, status FROM program_sessions WHERE date = ?",
             (sess_date,),
         ).fetchall()
+        climb_entries = [e for e in day_entries if str(e.get("type") or "") == "climbing"]
+        finger_entries = [e for e in day_entries if str(e.get("type") or "") == "finger"]
+        has_explicit_modified = any(
+            str(e.get("adherence_status") or "planned").strip().lower() in ("modified", "changed")
+            for e in day_entries
+        )
+
         for pr in prog_rows:
             cur_status = str(pr["status"] or "planned")
             planned_stype = str(pr["session_type"] or "").strip().lower()
             inc_finger = int(pr["include_finger"] or 0)
 
-            if entry_type == "finger":
-                if explicit_modified:
-                    if cur_status in ("planned", "completed"):
-                        conn.execute(
-                            "UPDATE program_sessions SET status = 'modified' WHERE id = ?",
-                            (pr["id"],),
-                        )
-                elif inc_finger == 1 and cur_status == "planned":
-                    conn.execute(
-                        "UPDATE program_sessions SET status = 'completed' WHERE id = ?",
-                        (pr["id"],),
-                    )
-            else:
-                pillar_mismatch = bool(logged_stype and planned_stype and logged_stype != planned_stype)
-                if explicit_modified or pillar_mismatch:
+            if climb_entries:
+                matched_pillar = any(
+                    str(e.get("session_type") or "").strip().lower() == planned_stype
+                    for e in climb_entries
+                )
+                extra_hard_blocks = len(
+                    [e for e in climb_entries if str(e.get("session_type") or "").lower() != "conditioning"]
+                ) > 1
+                if has_explicit_modified or not matched_pillar or extra_hard_blocks:
                     if cur_status in ("planned", "completed"):
                         conn.execute(
                             "UPDATE program_sessions SET status = 'modified' WHERE id = ?",
                             (pr["id"],),
                         )
                 elif cur_status == "planned":
+                    conn.execute(
+                        "UPDATE program_sessions SET status = 'completed' WHERE id = ?",
+                        (pr["id"],),
+                    )
+            elif finger_entries:
+                if has_explicit_modified:
+                    if cur_status in ("planned", "completed"):
+                        conn.execute(
+                            "UPDATE program_sessions SET status = 'modified' WHERE id = ?",
+                            (pr["id"],),
+                        )
+                elif inc_finger == 1 and cur_status == "planned":
                     conn.execute(
                         "UPDATE program_sessions SET status = 'completed' WHERE id = ?",
                         (pr["id"],),

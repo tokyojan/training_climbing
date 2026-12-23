@@ -30,6 +30,14 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { saveHolidayConfig } from '../lib/offlineStore';
+import { StructuredDateSelect } from './TravelModeCard';
+import {
+  GroupedDayHistory,
+  UnifiedWorkoutPanel,
+  type UnifiedDayRecord,
+} from './UnifiedWorkoutPanel';
+import type { ClimbingSession, FingerSession } from '../types';
 import {
   CLIMBING_METHODS_BY_TYPE,
   FEELING_STRONG_SCALE,
@@ -147,7 +155,19 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   onDirectSaved,
   preselectedProgramSession,
 }) => {
-  const [tab, setTab] = useState<'climbing' | 'finger' | 'history'>('climbing');
+  const [tab, setTab] = useState<'session' | 'history' | 'climbing' | 'finger'>('session');
+  const [serverClimbing, setServerClimbing] = useState<ClimbingSession[]>([]);
+  const [serverFinger, setServerFinger] = useState<FingerSession[]>([]);
+  const [unifiedAddDate, setUnifiedAddDate] = useState<string | null>(null);
+  const [unifiedEditTarget, setUnifiedEditTarget] = useState<
+    | { type: 'climbing'; entry: OfflineClimbingEntry | ClimbingSession }
+    | { type: 'finger'; entry: OfflineFingerEntry | FingerSession }
+    | null
+  >(null);
+  const [activeSessionSeed, setActiveSessionSeed] = useState<ProgramSession | null>(
+    preselectedProgramSession || null
+  );
+  const [unifiedKey, setUnifiedKey] = useState<number>(0);
   const [entries, setEntries] = useState<OfflineEntry[]>(() => loadOfflineEntries());
   const [deletedEntries, setDeletedEntries] = useState<OfflineDeletedEntry[]>(() =>
     loadDeletedOfflineEntries()
@@ -293,6 +313,9 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             saveOfflineBatterySnapshot(d.daily_battery);
             setSyncedBattery(d.daily_battery);
           }
+          if (d.climbing_holiday) saveHolidayConfig(d.climbing_holiday);
+          if (d.recent_climbing) setServerClimbing(d.recent_climbing);
+          if (d.recent_finger) setServerFinger(d.recent_finger);
         })
         .catch(() => {});
     }
@@ -449,17 +472,44 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   };
 
   const applyMobileTravelSwap = (sw: TravelSwapOption) => {
-    setTab('climbing');
-    setCType(sw.session_type);
-    const meta = findMethodMeta(sw.drill_type);
-    setCDrill(sw.drill_type);
-    setCRopeMode(sw.rope_mode);
-    setCIndoor(sw.rope_mode !== 'Outdoor Lead');
-    resetSetLogsForDrill(sw.drill_type);
-    if (meta?.defaultRestMin) setCRestMin(meta.defaultRestMin);
-    setCAdherence('modified');
-    setCChangedMode(true);
-    setCDeviationReason('Traveling Mode — equipment swap');
+    const basePs = suggestion.exact;
+    const seed: ProgramSession = basePs
+      ? {
+          ...basePs,
+          session_type: sw.session_type,
+          drill_type: sw.drill_type,
+          rope_mode: sw.rope_mode,
+          prescription_summary: sw.dose_summary,
+          include_finger: sw.preserves_finger_stimulus ? 1 : basePs.include_finger,
+        }
+      : {
+          id: `swap-${sw.id}-${Date.now()}`,
+          week_code: computeIsoWeekCode(activeDate),
+          weekday: '',
+          date: activeDate,
+          iso_weekday: 1,
+          session_type: sw.session_type,
+          drill_type: sw.drill_type,
+          rope_mode: sw.rope_mode,
+          target_dose: sw.dose_summary,
+          prescription_summary: sw.dose_summary,
+          stop_rule: '',
+          technique_cue: '',
+          include_finger: sw.preserves_finger_stimulus ? 1 : 0,
+          finger_prescription: null,
+          finger_protocol: null,
+          finger_edge_mm: null,
+          finger_sets: null,
+          finger_reps: null,
+          finger_weight_kg: null,
+          is_deload: 0,
+          status: 'modified',
+        };
+    setActiveSessionSeed(seed);
+    setUnifiedAddDate(null);
+    setUnifiedEditTarget(null);
+    setUnifiedKey((k) => k + 1);
+    setTab('session');
     setShowTravelDrawer(false);
     showToast(`Switched to ${sw.label}`);
   };
@@ -469,31 +519,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
   }, [healthByDate]);
 
   const applyProgramSession = (ps: ProgramSession) => {
-    setCDate(ps.date);
-    setFDate(ps.date);
-    setCType(ps.session_type);
+    setActiveSessionSeed(ps);
+    setUnifiedAddDate(null);
+    setUnifiedEditTarget(null);
+    setUnifiedKey((k) => k + 1);
+    setTab('session');
     const meta = findMethodMeta(ps.drill_type);
-    const resolvedDrill = meta ? ps.drill_type : CLIMBING_METHODS_BY_TYPE[ps.session_type][0].id;
-    setCDrill(resolvedDrill);
-    setCRopeMode(ps.rope_mode || meta?.ropeModes[0] || 'Lead');
-    setCIndoor(ps.rope_mode !== 'Outdoor Lead');
-    setCIsDeload(Boolean(ps.is_deload));
-    setFIsDeload(Boolean(ps.is_deload));
-    if (ps.technique_cue) setCTechniqueCue(ps.technique_cue);
-    if (meta?.defaultRestMin) setCRestMin(meta.defaultRestMin);
-    resetSetLogsForDrill(resolvedDrill);
-    setCAdherence('planned');
-    setCChangedMode(false);
-    setCDeviationReason('');
-    setFAdherence('planned');
-
-    if (ps.include_finger) {
-      if (ps.finger_protocol) setFProto(ps.finger_protocol);
-      if (ps.finger_edge_mm) setFEdge(ps.finger_edge_mm);
-      if (ps.finger_sets) setFSets(ps.finger_sets);
-      if (ps.finger_reps) setFReps(ps.finger_reps);
-      if (ps.finger_weight_kg) setFWeight(ps.finger_weight_kg);
-    }
     showToast(`Loaded ${ps.weekday} plan (${ps.session_type} · ${meta?.label || ps.drill_type})`);
   };
 
@@ -778,6 +809,18 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         setTravelMode(tm);
         msgs.push('Traveling Mode');
       }
+    }
+
+    if (obj.climbing_holiday && typeof obj.climbing_holiday === 'object') {
+      saveHolidayConfig(obj.climbing_holiday as import('../types').ClimbingHolidayConfig);
+      msgs.push('Holiday Target');
+    }
+
+    if (Array.isArray(obj.recent_climbing)) {
+      setServerClimbing(obj.recent_climbing as ClimbingSession[]);
+    }
+    if (Array.isArray(obj.recent_finger)) {
+      setServerFinger(obj.recent_finger as FingerSession[]);
     }
 
     return msgs.length > 0 ? `Synced ${msgs.join(' + ')} onto this phone!` : null;
@@ -1251,6 +1294,21 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                   </button>
                 </div>
               </div>
+              <div className="border-t border-slate-800/80 pt-2">
+                <StructuredDateSelect
+                  label="International Arrival Date (7-day jet-lag window)"
+                  value={travelMode.international_arrival_date}
+                  showQuickChips
+                  quickPreset="arrival"
+                  onChange={(iso) =>
+                    updateMobileTravelMode({
+                      ...travelMode,
+                      enabled: iso ? true : travelMode.enabled,
+                      international_arrival_date: iso,
+                    })
+                  }
+                />
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {TRAVEL_EQUIPMENT_LABELS.map(({ key, label }) => {
                   const checked = Boolean(travelMode.equipment[key as keyof TravelEquipment]);
@@ -1318,14 +1376,12 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                 </button>
                 <button
                   onClick={() => {
-                    const nextAdherence = applyDoDifferentForTab(tab, {
-                      cAdherence,
-                      cChangedMode,
-                      fAdherence,
-                    });
-                    setCAdherence(nextAdherence.cAdherence);
-                    setCChangedMode(nextAdherence.cChangedMode);
-                    setFAdherence(nextAdherence.fAdherence);
+                    setActiveSessionSeed(null);
+                    setUnifiedAddDate(null);
+                    setUnifiedEditTarget(null);
+                    setUnifiedKey((k) => k + 1);
+                    setTab('session');
+                    showToast('Cleared preset — pick any blocks for today.');
                   }}
                   className="flex min-h-[40px] items-center justify-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-300"
                 >
@@ -1384,25 +1440,16 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         </div>
       )}
 
-      {/* Segmented Tab Bar */}
-      <div className="mb-4 grid grid-cols-3 gap-1 rounded-2xl border border-slate-800 bg-slate-900 p-1 text-xs font-semibold">
+      {/* Unified 2-Tab Bar (Workout Session + Grouped History) */}
+      <div className="mb-4 grid grid-cols-2 gap-1 rounded-2xl border border-slate-800 bg-slate-900 p-1 text-xs font-semibold">
         <button
-          onClick={() => setTab('climbing')}
+          onClick={() => setTab('session')}
           className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
-            tab === 'climbing' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
+            tab === 'session' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
           }`}
         >
           <Mountain className="h-4 w-4" />
-          Climbing
-        </button>
-        <button
-          onClick={() => setTab('finger')}
-          className={`flex items-center justify-center gap-1.5 rounded-xl py-2.5 transition ${
-            tab === 'finger' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'
-          }`}
-        >
-          <Dumbbell className="h-4 w-4" />
-          Finger
+          Workout Session
         </button>
         <button
           onClick={() => setTab('history')}
@@ -1410,9 +1457,68 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
             tab === 'history' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
           }`}
         >
-          History ({entries.length})
+          History ({Math.max(entries.length, serverClimbing.length + serverFinger.length)})
         </button>
       </div>
+
+      {/* UNIFIED WORKOUT SESSION TAB */}
+      {tab === 'session' && (() => {
+        const targetD = unifiedEditTarget?.entry.date || unifiedAddDate || cDate;
+        const existC = [
+          ...entries.filter((e): e is OfflineClimbingEntry => e.type === 'climbing' && e.date === targetD),
+          ...serverClimbing.filter((s) => s.date === targetD && !entries.some((e) => `pwa-${e.id}` === s.external_id || e.id === s.external_id)),
+        ].map((c) => `${c.session_type || 'Climbing'} · ${findMethodMeta(c.drill_type || '')?.label || c.drill_type || 'Session'}`);
+        const existF = [
+          ...entries.filter((e): e is OfflineFingerEntry => e.type === 'finger' && e.date === targetD),
+          ...serverFinger.filter((s) => s.date === targetD && s.protocol_type !== 'rest_skip' && !entries.some((e) => `pwa-${e.id}` === s.external_id || e.id === s.external_id)),
+        ].map((f) => `${findFingerMeta(f.protocol_type)?.label || f.protocol_type} (${f.edge_mm ? `${f.edge_mm}mm · ` : ''}${f.sets}×${f.reps} @ ${f.weight_kg ?? '?'}kg)`);
+
+        return (
+          <UnifiedWorkoutPanel
+            key={`${unifiedKey}-${activeSessionSeed?.id || 'default'}`}
+            initialDate={unifiedAddDate || undefined}
+            initialProgramSession={unifiedAddDate || unifiedEditTarget ? null : activeSessionSeed}
+            prefilledEdit={unifiedEditTarget}
+            contextBanner={unifiedAddDate ? `Adding an extra block to ${unifiedAddDate} — saved alongside existing blocks.` : null}
+            existingDayBlocks={unifiedEditTarget ? undefined : { climbing: existC, finger: existF }}
+            defaultFingerWeightKg={lastFinger?.weight_kg ?? 30}
+            onCancelContext={() => {
+              setUnifiedAddDate(null);
+              setUnifiedEditTarget(null);
+              setActiveSessionSeed(null);
+              setUnifiedKey((k) => k + 1);
+            }}
+            onSaveBatch={async (batch, summary) => {
+              if (!isStandalonePwa) {
+                await api.saveSessionBatch(batch as Array<Record<string, unknown>>);
+                if (onDirectSaved) await onDirectSaved();
+                api.getDashboard().then((d) => {
+                  if (d.daily_battery) {
+                    saveOfflineBatterySnapshot(d.daily_battery);
+                    setSyncedBattery(d.daily_battery);
+                  }
+                  if (d.recent_climbing) setServerClimbing(d.recent_climbing);
+                  if (d.recent_finger) setServerFinger(d.recent_finger);
+                }).catch(() => {});
+                showToast(`Saved ${summary} to Mac DB & updated Daily Battery!`);
+              } else {
+                let latest = entries;
+                for (const item of batch) {
+                  const offItem = item as OfflineEntry;
+                  const exists = latest.some((e) => e.id === offItem.id);
+                  latest = exists ? updateOfflineEntry(offItem) : addOfflineEntry(offItem);
+                }
+                setEntries(latest);
+                showToast(`Saved ${summary} locally on iPhone! Sync when ready.`);
+              }
+              setUnifiedAddDate(null);
+              setUnifiedEditTarget(null);
+              setActiveSessionSeed(null);
+              setUnifiedKey((k) => k + 1);
+            }}
+          />
+        );
+      })()}
 
       {/* TAB 1: DYNAMIC 3-PILLAR CLIMBING LOGGER */}
       {tab === 'climbing' && (
@@ -1814,7 +1920,22 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
                   </div>
 
                   {/* Per-set outcome pills */}
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="border-t border-slate-800/80 pt-2">
+                <StructuredDateSelect
+                  label="International Arrival Date (7-day jet-lag window)"
+                  value={travelMode.international_arrival_date}
+                  showQuickChips
+                  quickPreset="arrival"
+                  onChange={(iso) =>
+                    updateMobileTravelMode({
+                      ...travelMode,
+                      enabled: iso ? true : travelMode.enabled,
+                      international_arrival_date: iso,
+                    })
+                  }
+                />
+              </div>
+              <div className="flex flex-wrap gap-1.5">
                     {activeSetConfig.outcomes.map((out) => (
                       <button
                         key={out}
@@ -2280,8 +2401,86 @@ export const MobileLoggerPWA: React.FC<MobileLoggerPWAProps> = ({
         </div>
       )}
 
-      {/* TAB 3: HISTORY */}
-      {tab === 'history' && (
+      {/* TAB 3: GROUPED HISTORY (+ Add Block & Edit) */}
+      {tab === 'history' && (() => {
+        const dayMap = new Map<string, UnifiedDayRecord>();
+        const ensure = (d: string) => {
+          if (!dayMap.has(d)) dayMap.set(d, { date: d, climbing: [], finger: [] });
+          return dayMap.get(d)!;
+        };
+        const seenIds = new Set<string>();
+        for (const e of entries) {
+          seenIds.add(e.id);
+          seenIds.add(`pwa-${e.id}`);
+          const rec = ensure(e.date);
+          if (e.type === 'climbing') rec.climbing.push(e);
+          else rec.finger.push(e);
+        }
+        for (const c of serverClimbing) {
+          if (seenIds.has(c.external_id)) continue;
+          ensure(c.date).climbing.push(c);
+        }
+        for (const f of serverFinger) {
+          if (f.protocol_type === 'rest_skip' || seenIds.has(f.external_id)) continue;
+          ensure(f.date).finger.push(f);
+        }
+        const groupedDays = Array.from(dayMap.values()).sort((a, b) => b.date.localeCompare(a.date));
+
+        return (
+          <div className="space-y-4">
+            <GroupedDayHistory
+              days={groupedDays}
+              onAddBlockForDay={(day) => {
+                setUnifiedEditTarget(null);
+                setUnifiedAddDate(day.date);
+                setUnifiedKey((k) => k + 1);
+                setTab('session');
+              }}
+              onEditClimbing={(c) => {
+                setUnifiedAddDate(null);
+                setUnifiedEditTarget({ type: 'climbing', entry: c });
+                setUnifiedKey((k) => k + 1);
+                setTab('session');
+              }}
+              onEditFinger={(f) => {
+                setUnifiedAddDate(null);
+                setUnifiedEditTarget({ type: 'finger', entry: f });
+                setUnifiedKey((k) => k + 1);
+                setTab('session');
+              }}
+              onDeleteBlock={async (id) => {
+                const nextEntries = deleteOfflineEntry(id);
+                setEntries(nextEntries);
+                setDeletedEntries(loadDeletedOfflineEntries());
+                setServerClimbing((prev) => prev.filter((c) => c.external_id !== id));
+                setServerFinger((prev) => prev.filter((f) => f.external_id !== id));
+                if (!isStandalonePwa) {
+                  try {
+                    await api.deletePwaEntry(id);
+                    setEntries(markAllSynced());
+                    setDeletedEntries(loadDeletedOfflineEntries());
+                    if (onDirectSaved) await onDirectSaved();
+                    api.getDashboard().then((d) => {
+                      if (d.daily_battery) {
+                        saveOfflineBatterySnapshot(d.daily_battery);
+                        setSyncedBattery(d.daily_battery);
+                      }
+                      if (d.recent_climbing) setServerClimbing(d.recent_climbing);
+                      if (d.recent_finger) setServerFinger(d.recent_finger);
+                    }).catch(() => {});
+                    showToast('Deleted block from Mac database.');
+                    return;
+                  } catch {
+                    // fallback offline
+                  }
+                }
+                showToast('Deleted on phone — tap Sync to remove from Mac too.');
+              }}
+            />
+          </div>
+        );
+      })()}
+      {false && tab === 'history' && (
         <div className="space-y-3">
           {entries.length === 0 ? (
             <div className="rounded-2xl border border-slate-800 bg-[#111827] p-6 text-center text-xs text-slate-400">

@@ -344,6 +344,16 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  saveSessionBatch: (entries: Array<Record<string, unknown>>) =>
+    requestJson<{ saved_finger: number; saved_climbing: number; external_ids: string[] }>(
+      '/api/session-batch',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries }),
+      }
+    ),
+
   getTravelMode: () => requestJson<TrainingPrioritiesPayload>('/api/travel-mode'),
   updateTravelMode: (payload: Partial<TravelModeConfig>) =>
     requestJson<TrainingPrioritiesPayload>('/api/travel-mode', {
@@ -356,6 +366,26 @@ export const api = {
   saveHoliday: (payload: Partial<ClimbingHolidayConfig>) =>
     requestJson<{ config: ClimbingHolidayConfig; crag_preview: CragPreview }>('/api/holiday', {
       method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  previewHolidayPlan: (payload: Partial<ClimbingHolidayConfig>) =>
+    requestJson<AdaptPreview>('/api/holiday/preview-plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  applyHolidayPlan: (payload: {
+    holiday_config: Partial<ClimbingHolidayConfig>;
+    proposed_weeks?: ProgramWeek[];
+  }) =>
+    requestJson<{
+      applied_weeks: number;
+      applied_sessions: number;
+      preserved_logged_sessions: number;
+      summary: string;
+    }>('/api/holiday/apply-plan', {
+      method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),

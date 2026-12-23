@@ -1,4 +1,4 @@
-import type { ProgramSession, ProgramWeek, SessionPillar } from '../types';
+import type { ClimbingHolidayConfig, ProgramSession, ProgramWeek, SessionPillar } from '../types';
 import { computeIsoWeekCode, idbGet, idbSet } from './offlineStore';
 
 export interface ExerciseDetails {
@@ -28,9 +28,17 @@ export interface MethodDefinition {
 
 export interface FingerExerciseDefinition {
   id: string;
+  category: 'tendon_neural' | 'muscle_hypertrophy';
+  categoryLabel: string;
+  loadMode: 'external_kg' | 'bw_plus_kg' | 'block_or_hang';
   label: string;
   source: string;
   doseHint: string;
+  quickSpec: {
+    targetLoad: string;
+    dose: string;
+    warmup: string;
+  };
   details: ExerciseDetails;
 }
 
@@ -752,154 +760,164 @@ export const CLIMBING_METHODS_BY_TYPE: Record<SessionPillar, MethodDefinition[]>
 export const FINGER_EXERCISE_CATALOG: FingerExerciseDefinition[] = [
   {
     id: 'pickup_block',
-    label: 'Pickup Block (No-Hang)',
-    source: 'No-Hang Pickup Protocol',
-    doseHint: '3–4 sets × 3–5 reps @ 3s pull, 3–4 min rest between sets (1–2 RIR).',
+    category: 'tendon_neural',
+    categoryLabel: 'Tendon & Neural Force',
+    loadMode: 'external_kg',
+    label: 'Heavy Block Pulls (3–5s Recruitment)',
+    source: 'Tendon & Neural Force Protocol',
+    doseHint: '3–4 sets × 3–5 reps @ 3s pull (85–95% max), 3–4 min rest (1–2 RIR).',
+    quickSpec: {
+      targetLoad: '85–95% of 3s max (1–2 RIR, external kg)',
+      dose: '3–4 sets × 3–5 reps · 3s hold · 3–4 min rest',
+      warmup: 'Ramp: 50% × 4 → 70% × 3 → 82% × 2 (90–120s rest)',
+    },
     details: {
-      summary: 'Single-hand pulling from the floor on a portable block—zero shoulder strain and easy to pair before climbing.',
-      whatItTrains: 'Maximum finger strength per hand while keeping whole-body fatigue very low.',
-      howToPickLoadOrGrade: 'Pick a weight where your last rep feels hard with 1–2 clean reps left in reserve (RIR 1–2).',
+      summary: 'Heavy floor-based edge pulls for fast motor-unit recruitment and tendon stiffness without shoulder fatigue.',
+      whatItTrains: 'Peak neural drive, rate of force development, and tendon stiffness per hand.',
+      howToPickLoadOrGrade: 'Pick a weight where the last rep leaves 1–2 clean reps in reserve with strict half-crimp form.',
       stepByStep: [
-        'Warm up gradually with 3–4 light pulls (e.g., 20 kg → 25 kg → 30 kg).',
-        'Do 3–4 reps of 3-second clean pulls per hand (= 1 set).',
-        'Rest 3–4 minutes between sets.',
+        'Warm up progressively over 3–4 light pulls up to ~82% of working load.',
+        'Ramp smoothly off the floor and hold 3–5 seconds per hand.',
+        'Rest 3–4 minutes between sets so force stays crisp.',
       ],
-      whenToStop: 'Stop adding weight if your half-crimp opens up or RIR drops to 0.',
-      howToProgress: 'Add +0.5 to +1.0 kg once all sets feel like 2 RIR with crisp form.',
+      whenToStop: 'Stop adding load if your middle knuckle opens or RIR drops below 1.',
+      howToProgress: 'Add +0.5 to +1.0 kg once all working sets hit 2 RIR cleanly.',
       commonMistakes: ['Yanking off the floor instead of building tension smoothly over 1 second.'],
     },
   },
   {
-    id: 'one_arm_hang',
-    label: '1-Arm Assisted Hang (Pulley)',
-    source: 'Unilateral Max Hang Protocol',
-    doseHint: '4 sets × 1 rep × 7–10s hold with counterweight pulley, 4–5 min rest.',
-    details: {
-      summary: 'Single-arm hang on a 20–22mm edge using a pulley counterweight to control exact load.',
-      whatItTrains: 'High-intensity unilateral finger strength and active shoulder stability.',
-      howToPickLoadOrGrade: 'Use enough counterweight so you hold 7–10s cleanly with 1–2s in reserve.',
-      stepByStep: [
-        'Warm up shoulders (scapular pulls) and progressive light hangs.',
-        'Hang 7–10 seconds per arm with active shoulder posture.',
-        'Rest 4–5 minutes between sets.',
-      ],
-      whenToStop: 'Stop if your shoulder sags or grip slips before 7 seconds.',
-      howToProgress: 'Remove 1–2 kg of counterweight assistance after 2–3 clean weeks.',
-      commonMistakes: ['Hanging passively on relaxed shoulders instead of engaging your lats/scapula.'],
-    },
-  },
-  {
     id: 'two_arm_hang',
-    label: '2-Arm Max Hang',
-    source: 'Bilateral Max Hang Protocol',
-    doseHint: '4–5 sets × 1 rep × 10s hold on 20mm edge, 3 min rest (1–3s in reserve).',
+    category: 'tendon_neural',
+    categoryLabel: 'Tendon & Neural Force',
+    loadMode: 'bw_plus_kg',
+    label: 'Heavy Max Hangs (7–10s Isometric)',
+    source: 'Tendon & Neural Force Protocol',
+    doseHint: '4–5 sets × 1 rep × 7–10s hold on 20mm edge (85–95% max), 3–5 min rest.',
+    quickSpec: {
+      targetLoad: '85–95% max (BW + added kg, 1–3s in reserve)',
+      dose: '4–5 sets × 1 rep · 7–10s hold · 3–5 min rest',
+      warmup: '10–15 min easy climbing + 3 progressive light hangs',
+    },
     details: {
-      summary: 'Classic two-arm weighted hang on a 20mm hangboard edge for 10 seconds.',
-      whatItTrains: 'Maximal finger strength in half-crimp or open-hand grip.',
-      howToPickLoadOrGrade: 'Add weight (belt/harness) so 10 seconds leaves 1–3 seconds in reserve.',
+      summary: 'Classic yielding isometric hang on a 20mm edge linking high finger load with active shoulders and core.',
+      whatItTrains: 'Maximal isometric finger force, tendon stiffness, and upper-body tension transfer.',
+      howToPickLoadOrGrade: 'Add or remove weight so a 10-second hold stops with 1–3 seconds in reserve.',
       stepByStep: [
-        'Warm up with 15 minutes of easy climbing or progressive light hangs.',
-        'Hang 10 seconds with engaged shoulders and clean grip.',
-        'Rest a full 3 minutes between sets.',
+        'Warm up shoulders with scapular pulls and progressive submaximal hangs.',
+        'Hang 7–10 seconds with engaged shoulders and steady breathing.',
+        'Rest a full 3–5 minutes between sets.',
       ],
-      whenToStop: 'End if fingers slip before 10s or half-crimp form breaks.',
-      howToProgress: 'Increase load slightly (or move to a smaller edge) only when 13+ seconds feels doable.',
-      commonMistakes: ['Shortening rest to 90 seconds, turning strength into endurance.'],
+      whenToStop: 'End the set if fingers unroll before 7 seconds or shoulders collapse.',
+      howToProgress: 'Increase load by +1–2 kg only when 12+ seconds feels controlled.',
+      commonMistakes: ['Cutting rest to 90 seconds, turning max strength into fatigue work.'],
     },
   },
   {
-    id: 'strength_hangs_10_5',
-    label: 'Strength Hangs (10s on / 5s off)',
-    source: 'Hangboard Endurance Protocol',
-    doseHint: '4–5 sets × 4–5 reps (10s hang / 5s rest), 1–2 min between sets.',
+    id: 'submax_tendon_pulls',
+    category: 'tendon_neural',
+    categoryLabel: 'Tendon & Neural Force',
+    loadMode: 'external_kg',
+    label: 'Submaximal Tendon Pulls (40% Collagen Pulse)',
+    source: 'High-Frequency Tendon Protocol',
+    doseHint: '10 min session · 10s on / 50s off @ ~40% max (feet on ground or light block).',
+    quickSpec: {
+      targetLoad: '~40% of max (easy, pain-free light tension)',
+      dose: '10 sets × 1 rep · 10s on / 50s off (10 min total)',
+      warmup: '2–3 very light 5s squeezes (minimal warmup needed)',
+    },
     details: {
-      summary: 'Short-rest cluster hangs (10s on, 5s off) bridging max strength and local strength-endurance.',
-      whatItTrains: 'Sustained finger force across short hold sequences.',
-      howToPickLoadOrGrade: 'Bodyweight or light added weight (~80–85% max) in half crimp.',
+      summary: 'Low-intensity submaximal loading that stimulates tendon and pulley remodeling with almost zero fatigue.',
+      whatItTrains: 'Connective-tissue collagen signaling, tendon resilience, and finger comfort between hard sessions.',
+      howToPickLoadOrGrade: 'Use roughly 40% of max load—feels easy with zero pump or strain.',
       stepByStep: [
-        'Complete 4–5 reps of 10s hanging / 5s shaking off.',
-        'Rest 1–2 minutes between sets.',
-        'Perform 4–5 sets total.',
+        'Stand with feet on the floor under a hangboard or hold a light block.',
+        'Pull smoothly for 10 seconds at ~40% effort, then rest 50 seconds.',
+        'Repeat for 10 minutes; allow 6+ hours before any hard climbing session.',
       ],
-      whenToStop: 'Stop if you cannot hold the full 10s on rep 4.',
-      howToProgress: 'Build from 4 reps/sets up to 5 before adding small weight.',
-      commonMistakes: ['Using max-hang weight and failing on rep 2.'],
+      whenToStop: 'Stop immediately if any sharp joint discomfort occurs.',
+      howToProgress: 'Stay consistent (3–5×/week in base blocks) before gently raising load.',
+      commonMistakes: ['Pulling too hard (above 50%), which turns a recovery tendon pulse into fatigue.'],
+    },
+  },
+  {
+    id: 'dynamic_finger_curls',
+    category: 'muscle_hypertrophy',
+    categoryLabel: 'Forearm Muscle Hypertrophy',
+    loadMode: 'external_kg',
+    label: 'Dynamic Finger Curls (8–12r Full-ROM Flexors)',
+    source: 'Forearm Hypertrophy Protocol',
+    doseHint: '3–4 sets × 8–12 reps (2–3s slow eccentric unroll + curl), 2 min rest (1–2 RIR).',
+    quickSpec: {
+      targetLoad: 'Moderate load hitting 8–12 reps at 1–2 RIR',
+      dose: '3–4 sets × 8–12 reps · 2–3s slow lower · 2 min rest',
+      warmup: '2 light sets of 10 smooth rolls before working weight',
+    },
+    details: {
+      summary: 'Full range-of-motion isotonic finger rolls with dumbbells, barbell, or loading pin for deep flexor muscle growth.',
+      whatItTrains: 'Direct forearm flexor muscle cross-sectional size with lower acute pulley stress than crimping.',
+      howToPickLoadOrGrade: 'Choose a weight where reps 10–12 feel slow and challenging while keeping full finger control.',
+      stepByStep: [
+        'Rest forearms on thighs/bench with wrists stable and hands open off the edge.',
+        'Slowly let the bar/weight roll down to the distal fingertips over 2–3 seconds.',
+        'Curl smoothly back up through a full finger close; pause briefly at the top.',
+      ],
+      whenToStop: 'End the set when grip unrolls abruptly instead of lowering under control.',
+      howToProgress: 'Build from 8 reps to 12 reps cleanly, then add +1–2.5 kg.',
+      commonMistakes: ['Dropping the weight too fast and skipping the slow eccentric unroll.'],
+    },
+  },
+  {
+    id: 'density_hangs',
+    category: 'muscle_hypertrophy',
+    categoryLabel: 'Forearm Muscle Hypertrophy',
+    loadMode: 'bw_plus_kg',
+    label: 'Density Hangs (25–40s Continuous to Failure)',
+    source: 'Long-Duration Isometric Hypertrophy Protocol',
+    doseHint: '3–4 sets × 25–40s continuous hang @ ~60–75% max on 20mm edge, 3 min rest.',
+    quickSpec: {
+      targetLoad: '~60–75% max (BW or assisted/added for 25–40s)',
+      dose: '3–4 sets × 1 rep · 25–40s continuous · 3 min rest',
+      warmup: '10 min light climbing + 2 easy 10s hangs',
+    },
+    details: {
+      summary: 'Long continuous isometric hangs near muscular failure that drive deep blood-flow occlusion and structural density.',
+      whatItTrains: 'Forearm muscle hypertrophy via high time-under-tension plus muscle-tendon junction resilience.',
+      howToPickLoadOrGrade: 'Select a load/edge where you reach strong fatigue right between 25 and 40 seconds.',
+      stepByStep: [
+        'Engage shoulders cleanly on a 20mm+ edge with relaxed neck and steady breathing.',
+        'Hold continuously with zero shaking out for 25–40 seconds.',
+        'Rest 3 minutes between sets.',
+      ],
+      whenToStop: 'Step down cleanly when fingers begin to slowly slide open.',
+      howToProgress: 'Add small weight once you hit 40 clean seconds on all sets.',
+      commonMistakes: ['Going too heavy and failing under 15s, or holding breath during the hang.'],
     },
   },
   {
     id: 'repeaters_7_3',
-    label: 'Repeaters (7s on / 3s off)',
-    source: 'Intermittent Repeater Protocol',
-    doseHint: '4–5 sets × 7 reps (7s hang / 3s rest), 2–3 min between sets.',
-    details: {
-      summary: 'Classic 7:3 intermittent repeaters for local forearm endurance on a hangboard.',
-      whatItTrains: 'Local capillary endurance and repeated gripping/releasing.',
-      howToPickLoadOrGrade: 'Choose weight/assistance where the 7th rep feels hard but clean.',
-      stepByStep: [
-        'Hang 7s, rest 3s, repeat 7 times (70s total per set).',
-        'Rest 2–3 minutes between sets.',
-        'Complete 4–5 sets.',
-      ],
-      whenToStop: 'Stop the set if grip opens before rep 6.',
-      howToProgress: 'Complete all sets cleanly before adding 1–2 kg.',
-      commonMistakes: ['Starting too heavy and turning it into a max test.'],
+    category: 'muscle_hypertrophy',
+    categoryLabel: 'Forearm Muscle Hypertrophy',
+    loadMode: 'block_or_hang',
+    label: 'Heavy Hypertrophy Repeaters (7s:3s Block or Hangboard)',
+    source: 'Intermittent Hypertrophy Protocol',
+    doseHint: '4–5 sets × 6–7 reps (7s on / 3s off @ ~70–75% max), 2.5–3 min rest.',
+    quickSpec: {
+      targetLoad: '~70–75% max (1–2 RIR on final rep; block or hang)',
+      dose: '4–5 sets × 6–7 reps · 7s on / 3s off · 2.5–3m rest',
+      warmup: 'Ramp: 2 easy sets of 3×(7s/3s) at ~45–55% effort',
     },
-  },
-  {
-    id: 'short_repeaters',
-    label: 'Short Repeaters (10s on / 30s off)',
-    source: 'Long-Rest Repeater Protocol',
-    doseHint: '3–5 sets × 6 reps (10s hang / 30s rest), 1 min between sets.',
     details: {
-      summary: 'Controlled repeaters with 30s rests between 10s hangs, alternating half-crimp and open-hand.',
-      whatItTrains: 'Grip stamina across different hand positions.',
-      howToPickLoadOrGrade: 'Bodyweight or light assistance on a comfortable 20mm+ edge.',
+      summary: 'High time-under-tension 7s:3s intervals usable on either a portable 20mm block or a hangboard.',
+      whatItTrains: 'Hypertrophic forearm pump (~170–210s total TUT) plus repeated high-tension grip endurance.',
+      howToPickLoadOrGrade: 'Pick a load where rep 6–7 produces heavy forearm burn with 1–2 reps in reserve.',
       stepByStep: [
-        'Hang 10s, rest 30s × 6 reps.',
-        'Rest 1 minute between sets (alternate half-crimp & open-hand).',
-        'Complete 3–5 sets.',
+        'Tag Block or Hangboard in the logger so % bodyweight tracks accurately.',
+        'Complete 6–7 cycles of 7 seconds pulling / 3 seconds light micro-release.',
+        'Rest 2.5–3 minutes between sets.',
       ],
-      whenToStop: 'Stop if shoulders fatigue or form slips.',
-      howToProgress: 'Build from 3 sets to 5 sets cleanly before adding weight.',
-      commonMistakes: ['Using full crimp with locked thumb.'],
-    },
-  },
-  {
-    id: 'hang_on_30s',
-    label: 'Hang On (30s Endurance Hang)',
-    source: 'Hangboard Endurance Protocol',
-    doseHint: 'Up to 8 sets × 30s continuous hang, 3 min rest.',
-    details: {
-      summary: 'Long 30-second continuous hangs building steady grip stamina and shoulder posture.',
-      whatItTrains: 'Isometric endurance and relaxed grip efficiency.',
-      howToPickLoadOrGrade: 'Pick a load/edge you can hold for 30s with a slight reserve.',
-      stepByStep: [
-        'Hang continuously for 30 seconds with active shoulders.',
-        'Rest 3 minutes.',
-        'Repeat for 4–8 sets.',
-      ],
-      whenToStop: 'End the set before form breaks.',
-      howToProgress: 'Increase weight slightly only when 40s feels comfortable.',
-      commonMistakes: ['Holding your breath during the 30-second hang.'],
-    },
-  },
-  {
-    id: 'test',
-    label: 'Strength Benchmark Test',
-    source: 'Max Force Benchmark Protocol',
-    doseHint: 'Progressive ramp up to max 7–10s hold or 3s max pickup, 4–5 min rest.',
-    details: {
-      summary: 'Periodic benchmark to measure your 100% finger load on a consistent edge and grip.',
-      whatItTrains: 'Measures peak force (% bodyweight) so training loads stay calibrated.',
-      howToPickLoadOrGrade: 'Start around 60% and add 2–5 kg per attempt with 4–5 min full rests.',
-      stepByStep: [
-        'Warm up completely over 15–20 minutes.',
-        'Make 3–5 progressive single attempts, resting 4–5 min between max tries.',
-        'Record exact edge mm, grip, body mass, and max clean weight.',
-      ],
-      whenToStop: 'Stop as soon as you find your cleanest max—do not keep retrying after failing.',
-      howToProgress: 'Retest only every 6–8 weeks when fresh.',
-      commonMistakes: ['Testing while tired or comparing 8mm numbers directly to 10mm numbers.'],
+      whenToStop: 'Stop the set if grip posture breaks before rep 5.',
+      howToProgress: 'Hit all 5 sets × 7 reps cleanly before adding +1–2 kg.',
+      commonMistakes: ['Using max-hang weight and failing by rep 3 instead of accumulating tension.'],
     },
   },
 ];
@@ -1105,7 +1123,7 @@ const OFFLINE_PROGRAM_KEY = 'climblog_offline_program_v3';
 
 export const DEFAULT_SEEDED_PROGRAM_WEEKS: ProgramWeek[] = [];
 
-function localTodayIso(): string {
+export function localTodayIso(): string {
   const now = new Date();
   const offsetMs = now.getTimezoneOffset() * 60000;
   return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
@@ -1121,20 +1139,53 @@ function formatShortDateRange(startIso: string, endIso: string): string {
   return sMon === eMon ? `${sMon} ${sDay}–${eDay}` : `${sMon} ${sDay}–${eMon} ${eDay}`;
 }
 
-export function buildDefaultRollingProgramWeeks(refDateStr?: string): ProgramWeek[] {
+export function buildDefaultRollingProgramWeeks(
+  refDateStr?: string,
+  holidayCfg?: Partial<ClimbingHolidayConfig> | null
+): ProgramWeek[] {
   const refIso = refDateStr || localTodayIso();
   const ref = new Date(`${refIso}T00:00:00Z`);
   const dayNum = ref.getUTCDay() || 7;
   const currentMonIso = addDaysIso(refIso, 1 - dayNum);
   const weeks: ProgramWeek[] = [];
 
-  for (let offset = -1; offset <= 4; offset++) {
+  const tripStart =
+    holidayCfg?.start_date && /^\d{4}-\d{2}-\d{2}$/.test(holidayCfg.start_date) && Number(holidayCfg.start_date.slice(0, 4)) >= 2020
+      ? holidayCfg.start_date
+      : null;
+  const tripEnd =
+    holidayCfg?.end_date && /^\d{4}-\d{2}-\d{2}$/.test(holidayCfg.end_date)
+      ? holidayCfg.end_date
+      : tripStart;
+  const tripMonIso = tripStart
+    ? addDaysIso(tripStart, 1 - (new Date(`${tripStart}T00:00:00Z`).getUTCDay() || 7))
+    : null;
+  const tripEndMonIso = tripEnd
+    ? addDaysIso(tripEnd, 1 - (new Date(`${tripEnd}T00:00:00Z`).getUTCDay() || 7))
+    : tripMonIso;
+  const tripOffsetEnd = tripEndMonIso
+    ? Math.max(4, Math.min(12, Math.round((new Date(`${tripEndMonIso}T00:00:00Z`).getTime() - new Date(`${currentMonIso}T00:00:00Z`).getTime()) / (7 * 86400000))))
+    : 4;
+
+  for (let offset = -1; offset <= tripOffsetEnd; offset++) {
     const monIso = addDaysIso(currentMonIso, offset * 7);
     const sunIso = addDaysIso(monIso, 6);
     const weekCode = computeIsoWeekCode(monIso);
     const isoWeekNum = Number(weekCode.slice(-2)) || 1;
-    const isDeload = isoWeekNum % 4 === 0 ? 1 : 0;
-    const phaseLabel = isDeload
+    const isTripWeek = Boolean(tripMonIso && tripEndMonIso && monIso >= tripMonIso && monIso <= tripEndMonIso);
+    const wksToTrip = tripMonIso
+      ? Math.round((new Date(`${tripMonIso}T00:00:00Z`).getTime() - new Date(`${monIso}T00:00:00Z`).getTime()) / (7 * 86400000))
+      : 99;
+    const isTaper = wksToTrip === 1;
+    const isSpecificity = wksToTrip === 2 || wksToTrip === 3;
+    const isDeload = isTaper ? 1 : !isTripWeek && !isSpecificity && isoWeekNum % 4 === 0 ? 1 : 0;
+    const phaseLabel = isTripWeek
+      ? 'Goal Performance Trip'
+      : isTaper
+      ? 'Peaking Taper'
+      : isSpecificity
+      ? 'Specificity & Redpoint'
+      : isDeload
       ? 'De-load / Recovery'
       : offset >= 3
       ? 'Specificity & Redpoint'

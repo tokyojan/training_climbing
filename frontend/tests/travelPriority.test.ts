@@ -2,6 +2,10 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { computeClientDailyBattery } from '../src/lib/batteryEngine';
 import {
+  buildDefaultRollingProgramWeeks,
+  FINGER_EXERCISE_CATALOG,
+} from '../src/lib/methodCatalog';
+import {
   computeClientFingerAndJetlagStatus,
   DEFAULT_TRAVEL_MODE,
   recommendTravelSwaps,
@@ -213,5 +217,183 @@ describe('travel, jet-lag, finger detraining priority & conditioning', () => {
     });
     assert.ok(base.today.forearm - withCond.today.forearm <= 3);
     assert.ok(base.today.finger - withCond.today.finger <= 2);
+  });
+
+  it('ignores corrupted international arrival dates with year < 2020', () => {
+    const res = computeClientFingerAndJetlagStatus({
+      entries: [],
+      travelMode: {
+        ...DEFAULT_TRAVEL_MODE,
+        enabled: true,
+        international_arrival_date: '0026-01-08',
+      },
+      targetDate: '2026-12-23',
+    });
+    assert.equal(res.jetlag.active, false);
+  });
+
+  it('provides 3 tendon/neural and 3 forearm muscle elite protocols with quickSpec', () => {
+    assert.equal(FINGER_EXERCISE_CATALOG.length, 6);
+    const tendon = FINGER_EXERCISE_CATALOG.filter((e) => e.category === 'tendon_neural');
+    const muscle = FINGER_EXERCISE_CATALOG.filter((e) => e.category === 'muscle_hypertrophy');
+    assert.equal(tendon.length, 3);
+    assert.equal(muscle.length, 3);
+    for (const ex of FINGER_EXERCISE_CATALOG) {
+      assert.ok(ex.quickSpec.targetLoad.length > 0);
+      assert.ok(ex.quickSpec.dose.length > 0);
+      assert.ok(ex.quickSpec.warmup.length > 0);
+    }
+  });
+
+  it('anchors default rolling weeks to Peaking Taper and Goal Performance Trip when holiday is set', () => {
+    const weeks = buildDefaultRollingProgramWeeks('2026-12-23', {
+      start_date: '2027-01-18',
+      end_date: '2027-01-24',
+      location: 'Siurana',
+    });
+    const labels = weeks.map((w) => w.phase_label);
+    assert.ok(labels.includes('Peaking Taper'));
+    assert.ok(labels.includes('Goal Performance Trip'));
+  });
+
+  it('heavily penalizes stacked finger RIR 1 + 4x4 failure overload in client battery', () => {
+    const entries: OfflineEntry[] = [
+      makeFinger({
+        id: 'f-ol',
+        date: '2026-12-22',
+        edge_mm: 8,
+        sets: 4,
+        reps: 4,
+        weight_kg: 30,
+        rir_left: 1,
+        rir_right: 1,
+        feeling_strong: 3,
+      }),
+      makeClimb({
+        id: 'c-ol',
+        date: '2026-12-22',
+        week_code: 'wk2652',
+        session_type: 'Power Endurance',
+        drill_type: 'boulder_4x4_bible',
+        rope_mode: 'Spray Wall',
+        wall_angle: 'Steep (30°+)',
+        duration_min: 60,
+        sets_count: 5,
+        rpe: 8,
+        peak_pump: 7,
+        feeling_strong: 3,
+        set_logs: [
+          { set_num: 1, grade: 'V2', outcome: '4/4 Clean', comment: '' },
+          { set_num: 2, grade: 'V2', outcome: '4/4 Clean', comment: '' },
+          { set_num: 3, grade: 'V3', outcome: 'Fell Early', comment: '' },
+          { set_num: 4, grade: 'V2', outcome: '3/4 Reps', comment: '' },
+          { set_num: 5, grade: 'V2', outcome: 'Fell Early', comment: 'too tired to continue' },
+        ],
+      }),
+    ];
+    const bat22 = computeClientDailyBattery({
+      healthByDate: {
+        '2026-12-22': {
+          date: '2026-12-22',
+          sleep_total_min: 480,
+          sleep_deep_min: 80,
+          sleep_rem_min: 95,
+          sleep_core_min: 305,
+          sleep_awake_min: 10,
+          sleep_score: 95,
+          sleep_source: 'Watch',
+          bedtime_local: '23:00',
+          wake_local: '07:00',
+          hrv_ms: 52,
+          hrv_overnight_ms: 52,
+          hrv_effective_ms: 52,
+          hrv_60d_avg: 45,
+          hrv_60d_low: 35,
+          hrv_60d_high: 55,
+          rhr_bpm: 60,
+          rhr_60d_avg: 65,
+          rhr_60d_low: 60,
+          rhr_60d_high: 70,
+          resp_rate: 14,
+          body_mass_kg: 70,
+          body_fat_pct: null,
+          lean_mass_kg: null,
+          readiness_score: 92,
+        },
+      },
+      entries,
+      programWeeks: [],
+      checkinsByDate: {},
+      targetDate: '2026-12-22',
+    });
+    assert.equal(bat22.today.compound_overload, true);
+    assert.ok(bat22.today.evening_score <= 36, `expected <= 36, got ${bat22.today.evening_score}`);
+
+    const bat23 = computeClientDailyBattery({
+      healthByDate: {
+        '2026-12-22': {
+          date: '2026-12-22',
+          sleep_total_min: 480,
+          sleep_deep_min: 80,
+          sleep_rem_min: 95,
+          sleep_core_min: 305,
+          sleep_awake_min: 10,
+          sleep_score: 95,
+          sleep_source: 'Watch',
+          bedtime_local: '23:00',
+          wake_local: '07:00',
+          hrv_ms: 52,
+          hrv_overnight_ms: 52,
+          hrv_effective_ms: 52,
+          hrv_60d_avg: 45,
+          hrv_60d_low: 35,
+          hrv_60d_high: 55,
+          rhr_bpm: 60,
+          rhr_60d_avg: 65,
+          rhr_60d_low: 60,
+          rhr_60d_high: 70,
+          resp_rate: 14,
+          body_mass_kg: 70,
+          body_fat_pct: null,
+          lean_mass_kg: null,
+          readiness_score: 92,
+        },
+        '2026-12-23': {
+          date: '2026-12-23',
+          sleep_total_min: 460,
+          sleep_deep_min: 70,
+          sleep_rem_min: 90,
+          sleep_core_min: 300,
+          sleep_awake_min: 12,
+          sleep_score: 90,
+          sleep_source: 'Watch',
+          bedtime_local: '23:00',
+          wake_local: '07:00',
+          hrv_ms: 49,
+          hrv_overnight_ms: 49,
+          hrv_effective_ms: 49,
+          hrv_60d_avg: 45,
+          hrv_60d_low: 35,
+          hrv_60d_high: 55,
+          rhr_bpm: 62,
+          rhr_60d_avg: 65,
+          rhr_60d_low: 60,
+          rhr_60d_high: 70,
+          resp_rate: 14,
+          body_mass_kg: 70,
+          body_fat_pct: null,
+          lean_mass_kg: null,
+          readiness_score: 88,
+        },
+      },
+      entries,
+      programWeeks: [],
+      checkinsByDate: {},
+      targetDate: '2026-12-23',
+    });
+    assert.ok(
+      bat23.today.morning_score >= 40 && bat23.today.morning_score <= 58,
+      `expected 40..58, got ${bat23.today.morning_score}`
+    );
   });
 });

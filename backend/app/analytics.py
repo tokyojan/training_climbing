@@ -34,6 +34,8 @@ DEFAULT_CLIMBING_HOLIDAY_CONFIG: dict[str, Any] = {
     "location": "",
     "start_date": "",
     "end_date": "",
+    "climbing_rhythm": "two_on_one_off",
+    "stay_days": None,
     "effective_climbing_days": 5,
     "jetlag_on_arrival": False,
     "target_onsight_grade": "6a+–6b+",
@@ -45,6 +47,68 @@ DEFAULT_CLIMBING_HOLIDAY_CONFIG: dict[str, Any] = {
     "extra_notes": "",
     "last_conversation_id": None,
 }
+
+VALID_CLIMBING_RHYTHMS = ("two_on_one_off", "every_day_light", "one_on_one_off", "ai_paces")
+
+PE_DRILLS = {
+    "double_laps",
+    "spray_circuit",
+    "routes_2x4",
+    "boulder_4x4_bible",
+    "boulder_4x4_horst",
+    "foot_on_campus",
+    "linked_boulder_circuit",
+}
+
+HYPERTROPHY_FINGER_PROTOCOLS = {
+    "dynamic_finger_curls",
+    "density_hangs",
+    "repeaters_7_3",
+}
+
+
+def _sanitize_iso_date(val: Any, min_year: int = 2020, max_year: int = 2100) -> str | None:
+    """Parse an ISO YYYY-MM-DD date and reject corrupted/intermediate years (e.g. 0026-01-08)."""
+    s = str(val or "").strip()
+    if not s:
+        return None
+    try:
+        d = date.fromisoformat(s[:10])
+    except ValueError:
+        return None
+    if not (min_year <= d.year <= max_year):
+        return None
+    return d.isoformat()
+
+
+def compute_holiday_stay_and_climbing_days(
+    start_date: str,
+    end_date: str,
+    climbing_rhythm: str,
+    fallback_days: int = 5,
+) -> tuple[int | None, int]:
+    """Derive total stay length and estimated climbing days from dates and selected rhythm."""
+    s_clean = _sanitize_iso_date(start_date)
+    e_clean = _sanitize_iso_date(end_date)
+    if s_clean and e_clean:
+        try:
+            sd = date.fromisoformat(s_clean)
+            ed = date.fromisoformat(e_clean)
+            if ed >= sd:
+                stay_days = max(1, min(60, (ed - sd).days + 1))
+                if climbing_rhythm == "every_day_light":
+                    eff = stay_days
+                elif climbing_rhythm == "one_on_one_off":
+                    eff = max(1, math.ceil(stay_days / 2))
+                elif climbing_rhythm == "ai_paces":
+                    eff = max(1, round(stay_days * 0.68))
+                else:
+                    eff = max(1, math.ceil(stay_days * 2 / 3))
+                return stay_days, min(stay_days, eff)
+        except ValueError:
+            pass
+    return None, max(1, min(30, int(fallback_days or 5)))
+
 
 FINGER_SUBSTITUTE_DRILLS = {"moonboard", "prepared_limit", "max_bouldering", "lockoff_tension"}
 
@@ -58,8 +122,9 @@ def get_travel_mode_config(conn: sqlite3.Connection) -> dict[str, Any]:
             if isinstance(loaded, dict):
                 cfg["enabled"] = bool(loaded.get("enabled", False))
                 cfg["destination"] = str(loaded.get("destination") or "")
-                arr = loaded.get("international_arrival_date")
-                cfg["international_arrival_date"] = str(arr)[:10] if arr else None
+                cfg["international_arrival_date"] = _sanitize_iso_date(
+                    loaded.get("international_arrival_date")
+                )
                 try:
                     cfg["timezone_shift_hours"] = int(loaded.get("timezone_shift_hours") or 0)
                 except (TypeError, ValueError):
@@ -81,15 +146,9 @@ def save_travel_mode_config(conn: sqlite3.Connection, payload: dict[str, Any]) -
     if "destination" in payload:
         cur["destination"] = str(payload.get("destination") or "").strip()
     if "international_arrival_date" in payload:
-        arr = str(payload.get("international_arrival_date") or "").strip()
-        if arr:
-            try:
-                date.fromisoformat(arr[:10])
-                cur["international_arrival_date"] = arr[:10]
-            except ValueError:
-                cur["international_arrival_date"] = None
-        else:
-            cur["international_arrival_date"] = None
+        cur["international_arrival_date"] = _sanitize_iso_date(
+            payload.get("international_arrival_date")
+        )
     if "timezone_shift_hours" in payload:
         try:
             cur["timezone_shift_hours"] = max(0, min(14, int(payload.get("timezone_shift_hours") or 0)))
@@ -101,6 +160,51 @@ def save_travel_mode_config(conn: sqlite3.Connection, payload: dict[str, Any]) -
                 cur["equipment"][k] = bool(payload["equipment"][k])
     set_setting(conn, "travel_mode_config", json.dumps(cur))
     return cur
+
+
+def _format_holiday_goal_memory(cfg: dict[str, Any]) -> str:
+    loc = str(cfg.get("location") or "").strip() or "Climbing Holiday"
+    s = cfg.get("start_date") or ""
+    e = cfg.get("end_date") or ""
+    date_part = f"{s} to {e}" if (s and e) else s
+    rhythm_labels = {
+        "two_on_one_off": "2 days on / 1 rest",
+        "every_day_light": "every day light pacing",
+        "one_on_one_off": "1 day on / 1 rest",
+        "ai_paces": "AI-paced rest days",
+    }
+    rhythm_txt = rhythm_labels.get(str(cfg.get("climbing_rhythm") or "two_on_one_off"), "2 days on / 1 rest")
+    styles = ", ".join(cfg.get("route_styles") or [])
+    parts = [f"Target Climbing Holiday: {loc} ({date_part})"]
+    if cfg.get("stay_days"):
+        parts.append(f"{cfg['stay_days']}d stay · {cfg['effective_climbing_days']}d climbing ({rhythm_txt})")
+    if cfg.get("target_onsight_grade") or cfg.get("target_redpoint_grade"):
+        parts.append(f"OS {cfg.get('target_onsight_grade') or '?'} / RP {cfg.get('target_redpoint_grade') or '?'}")
+    if styles:
+        parts.append(f"Target styles: {styles}")
+    return " · ".join(parts)
+
+
+def sync_holiday_goal_memory(conn: sqlite3.Connection, cfg: dict[str, Any]) -> None:
+    """Keep coach_memory category='goal' dynamically synced to the active Climbing Holiday."""
+    start_clean = _sanitize_iso_date(cfg.get("start_date"))
+    conn.execute("UPDATE coach_memory SET active = 0 WHERE category = 'goal'")
+    if not start_clean:
+        return
+    content = _format_holiday_goal_memory(cfg)
+    existing = conn.execute(
+        "SELECT id FROM coach_memory WHERE category = 'goal' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE coach_memory SET content = ?, active = 1 WHERE id = ?",
+            (content, existing["id"]),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO coach_memory (category, content, created_at, active) VALUES ('goal', ?, ?, 1)",
+            (content, datetime.utcnow().replace(microsecond=0).isoformat() + "+00:00"),
+        )
 
 
 def get_climbing_holiday_config(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -117,6 +221,16 @@ def get_climbing_holiday_config(conn: sqlite3.Connection) -> dict[str, Any]:
                                 cfg[k] = max(1, min(30, int(loaded[k])))
                             except (TypeError, ValueError):
                                 cfg[k] = default_v
+                        elif k == "stay_days":
+                            try:
+                                cfg[k] = int(loaded[k]) if loaded[k] else None
+                            except (TypeError, ValueError):
+                                cfg[k] = None
+                        elif k == "climbing_rhythm":
+                            val = str(loaded[k]).strip()
+                            cfg[k] = val if val in VALID_CLIMBING_RHYTHMS else "two_on_one_off"
+                        elif k in ("start_date", "end_date"):
+                            cfg[k] = _sanitize_iso_date(loaded[k]) or ""
                         elif k == "route_styles" and isinstance(loaded[k], list):
                             cfg[k] = [str(x).strip() for x in loaded[k] if str(x).strip()]
                         elif k in ("jetlag_on_arrival", "has_portable_block"):
@@ -130,6 +244,14 @@ def get_climbing_holiday_config(conn: sqlite3.Connection) -> dict[str, Any]:
                             cfg[k] = str(loaded[k])
         except json.JSONDecodeError:
             pass
+    stay_days, eff_days = compute_holiday_stay_and_climbing_days(
+        cfg.get("start_date", ""),
+        cfg.get("end_date", ""),
+        cfg.get("climbing_rhythm", "two_on_one_off"),
+        cfg.get("effective_climbing_days", 5),
+    )
+    cfg["stay_days"] = stay_days
+    cfg["effective_climbing_days"] = eff_days
     return cfg
 
 
@@ -138,8 +260,6 @@ def save_climbing_holiday_config(conn: sqlite3.Connection, payload: dict[str, An
     for k in (
         "thecrag_url",
         "location",
-        "start_date",
-        "end_date",
         "target_onsight_grade",
         "target_redpoint_grade",
         "trip_focus",
@@ -148,6 +268,13 @@ def save_climbing_holiday_config(conn: sqlite3.Connection, payload: dict[str, An
     ):
         if k in payload and payload[k] is not None:
             cur[k] = str(payload[k]).strip()
+    if "start_date" in payload:
+        cur["start_date"] = _sanitize_iso_date(payload.get("start_date")) or ""
+    if "end_date" in payload:
+        cur["end_date"] = _sanitize_iso_date(payload.get("end_date")) or ""
+    if "climbing_rhythm" in payload and payload["climbing_rhythm"] is not None:
+        r_val = str(payload["climbing_rhythm"]).strip()
+        cur["climbing_rhythm"] = r_val if r_val in VALID_CLIMBING_RHYTHMS else "two_on_one_off"
     if cur["trip_focus"] not in ("onsight_volume", "balanced", "redpoint_project"):
         cur["trip_focus"] = "balanced"
     if cur["climate_conditions"] not in ("hot_humid", "mild", "cool_crisp"):
@@ -168,7 +295,18 @@ def save_climbing_holiday_config(conn: sqlite3.Connection, payload: dict[str, An
             cur["last_conversation_id"] = int(payload["last_conversation_id"]) if payload["last_conversation_id"] else None
         except (TypeError, ValueError):
             cur["last_conversation_id"] = None
+
+    stay_days, eff_days = compute_holiday_stay_and_climbing_days(
+        cur.get("start_date", ""),
+        cur.get("end_date", ""),
+        cur.get("climbing_rhythm", "two_on_one_off"),
+        cur.get("effective_climbing_days", 5),
+    )
+    cur["stay_days"] = stay_days
+    cur["effective_climbing_days"] = eff_days
     set_setting(conn, "climbing_holiday_config", json.dumps(cur))
+    if "start_date" in payload or "end_date" in payload or "location" in payload or "climbing_rhythm" in payload or "route_styles" in payload:
+        sync_holiday_goal_memory(conn, cur)
     return cur
 
 
@@ -689,7 +827,26 @@ def compute_training_priorities_and_travel(
 
 
 def _resolve_goal_target(conn: sqlite3.Connection, ref_d: date) -> dict[str, Any]:
-    """Resolve optional upcoming trip/goal target dynamically from local program or schedule tables."""
+    """Resolve upcoming trip/goal target dynamically — Climbing Holiday Mode takes priority."""
+    h_cfg = get_climbing_holiday_config(conn)
+    h_start = _sanitize_iso_date(h_cfg.get("start_date"))
+    if h_start:
+        g_date = date.fromisoformat(h_start)
+        loc = str(h_cfg.get("location") or "").strip()
+        if not loc and h_cfg.get("thecrag_url"):
+            slug = str(h_cfg["thecrag_url"]).rstrip("/").split("/")[-1]
+            loc = slug.replace("-", " ").replace("_", " ").title()
+        h_end = _sanitize_iso_date(h_cfg.get("end_date"))
+        span = f"{h_start}–{h_end}" if (h_end and h_end != h_start) else h_start
+        label = f"{loc} ({span})" if loc else f"Climbing Holiday ({span})"
+        return {
+            "goal_date": h_start,
+            "days_to_goal": (g_date - ref_d).days,
+            "goal_label": label,
+            "goal_end_date": h_end or h_start,
+            "goal_location": loc or "Climbing Holiday",
+            "goal_source": "climbing_holiday",
+        }
     row = conn.execute(
         "SELECT start_date, date_range FROM program_weeks WHERE phase_label = 'Goal Performance Trip' ORDER BY start_date DESC LIMIT 1"
     ).fetchone()
@@ -704,6 +861,9 @@ def _resolve_goal_target(conn: sqlite3.Connection, ref_d: date) -> dict[str, Any
                 "goal_date": row["start_date"],
                 "days_to_goal": (g_date - ref_d).days,
                 "goal_label": str(row["date_range"] or "Goal Trip"),
+                "goal_end_date": row["start_date"],
+                "goal_location": str(row["date_range"] or "Goal Trip"),
+                "goal_source": "program_weeks",
             }
         except ValueError:
             pass
@@ -711,6 +871,9 @@ def _resolve_goal_target(conn: sqlite3.Connection, ref_d: date) -> dict[str, Any
         "goal_date": None,
         "days_to_goal": None,
         "goal_label": "Active Training Block",
+        "goal_end_date": None,
+        "goal_location": None,
+        "goal_source": "none",
     }
 
 
@@ -845,12 +1008,20 @@ def enrich_finger_sessions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         effective_load = None
         pct_bw = None
         if w is not None:
-            if proto == "pickup_block":
+            raw_low = str(item.get("raw_notes") or "").lower()
+            if proto in ("pickup_block", "submax_tendon_pulls", "dynamic_finger_curls"):
                 effective_load = round(w, 2)
                 pct_bw = round((w / bw) * 100.0, 1)
-            elif proto in ("one_arm_hang", "test", "two_arm_hang"):
+            elif proto == "repeaters_7_3":
+                is_block = "[block]" in raw_low or "pickup block" in raw_low or "no-hang" in raw_low
+                effective_load = round(w, 2) if is_block else round(bw + w, 2)
+                pct_bw = round((effective_load / bw) * 100.0, 1)
+            elif proto in ("one_arm_hang", "test", "two_arm_hang", "density_hangs"):
                 effective_load = round(bw + w, 2)
                 pct_bw = round((effective_load / bw) * 100.0, 1)
+            else:
+                effective_load = round(w, 2)
+                pct_bw = round((w / bw) * 100.0, 1)
         item["body_mass_kg"] = round(bw, 1)
         item["effective_load_kg"] = effective_load
         item["pct_bw"] = pct_bw
@@ -1335,6 +1506,8 @@ def get_program_payload(conn: sqlite3.Connection, target_date: str | None = None
         "travel_mode": priorities["travel_mode"],
         "jetlag_status": priorities["jetlag_status"],
         "finger_priority": priorities["finger_priority"],
+        "travel_swaps_by_session": priorities["travel_swaps_by_session"],
+        "climbing_holiday": get_climbing_holiday_config(conn),
         "travel_swaps_by_session": priorities["travel_swaps_by_session"],
     }
 
@@ -1857,7 +2030,7 @@ def compute_recovery_insights(
         if d >= recent_7d_cutoff
         and (
             workouts_by_date[d].get("session_type") == "Power Endurance"
-            or workouts_by_date[d].get("drill_type") == "double_laps"
+            or workouts_by_date[d].get("drill_type") in PE_DRILLS
         )
     ]
     heavy_blowout_dates = [
@@ -2375,6 +2548,43 @@ def _build_battery_plan_match(
     }
 
 
+def _count_failed_sets(
+    session: dict[str, Any],
+    is_pe: bool = False,
+    rpe: float = 0.0,
+    pump: float = 0.0,
+) -> int:
+    """Count failed/incomplete/exhausted sets; 'hung'/'took' counts only on high-strain PE sessions."""
+    always_fail_terms = ("fell", "fail", "3/4", "2/4", "1/4", "0/4", "too tired", "exhaust")
+    pe_fail_terms = ("hung", "took")
+    allow_pe_terms = is_pe and (rpe >= 8.0 or pump >= 8.0)
+    fail_terms = always_fail_terms + pe_fail_terms if allow_pe_terms else always_fail_terms
+    raw_sets = session.get("set_logs") or session.get("sets_json")
+    sets_list: list[Any] = []
+    if isinstance(raw_sets, list):
+        sets_list = raw_sets
+    elif isinstance(raw_sets, str) and raw_sets.strip().startswith("["):
+        try:
+            parsed = json.loads(raw_sets)
+            if isinstance(parsed, list):
+                sets_list = parsed
+        except json.JSONDecodeError:
+            sets_list = []
+    count = 0
+    if sets_list:
+        for s in sets_list:
+            if not isinstance(s, dict):
+                continue
+            blob = f"{s.get('outcome') or ''} {s.get('comment') or ''} {s.get('grade') or ''}".lower()
+            if any(t in blob for t in fail_terms):
+                count += 1
+    else:
+        blob = f"{session.get('grades_summary') or ''} {session.get('raw_notes') or ''}".lower()
+        for t in ("fell early", "fell lap", "too tired", "failed"):
+            count += blob.count(t)
+    return min(10, count)
+
+
 def compute_daily_battery(
     conn: sqlite3.Connection,
     health: dict[str, Any] | None = None,
@@ -2443,6 +2653,8 @@ def compute_daily_battery(
     finger_fatigue = 6.0
     prev_date_obj: date | None = None
     prev_evening_battery: int | None = None
+    prev_sys_exertion_drain = 0.0
+    prev_overload_label: str | None = None
 
     recent_watch_sys: list[float] = []
     recent_hrv_vals: list[float] = []
@@ -2570,12 +2782,20 @@ def compute_daily_battery(
                 sys_val -= 16.0
             s_score = int(round(_clamp(sys_val, 20.0, 96.0)))
 
-        # 2. Overnight decay into morning of date d
+        # 2. Overnight decay into morning of date d (extended recovery curve on deep overreach)
         sleep_repair_mult = 1.08 if s_score >= 82 else (1.0 if s_score >= 60 else 0.84)
-        tau_f = 2.35 if forearm_fatigue > 45.0 else 2.0
-        tau_n = 2.15
+        tau_f = 2.55 if forearm_fatigue > 65.0 else (2.35 if forearm_fatigue > 45.0 else 2.0)
+        tau_n = 2.35 if finger_fatigue > 65.0 else 2.15
         forearm_fatigue *= math.exp(-dt_days * sleep_repair_mult / tau_f)
         finger_fatigue *= math.exp(-dt_days * sleep_repair_mult / tau_n)
+
+        # Residual CNS carryover from an overloaded session yesterday
+        cns_carryover = (
+            round(0.22 * prev_sys_exertion_drain)
+            if (dt_days == 1 and prev_sys_exertion_drain >= 14.0)
+            else 0
+        )
+        s_morning = int(round(_clamp(s_score - cns_carryover, 18.0, 100.0)))
 
         # Rolling ACWR (7d acute / 28d chronic weekly avg)
         cut_7 = d_obj - timedelta(days=6)
@@ -2601,9 +2821,9 @@ def compute_daily_battery(
         fc_mod_f = -12.0 if forearm_feeling == "sore" else (5.0 if forearm_feeling == "fresh" else 0.0)
         fc_mod_n = -9.0 if forearm_feeling == "sore" else (4.0 if forearm_feeling == "fresh" else 0.0)
 
-        f_morning = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 12.0, 100.0)))
-        n_morning = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 15.0, 100.0)))
-        morning_battery = _bottleneck_battery_score(s_score, f_morning, n_morning)
+        f_morning = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 8.0, 100.0)))
+        n_morning = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 10.0, 100.0)))
+        morning_battery = _bottleneck_battery_score(s_morning, f_morning, n_morning)
 
         overnight_recharge = (
             max(0, morning_battery - prev_evening_battery)
@@ -2616,6 +2836,11 @@ def compute_daily_battery(
         day_n_drain = 0.0
         day_has_workout = bool(c_rows or f_rows)
         day_pe_seen = False
+        hard_climb_count = 0
+        hard_finger_count = 0
+        has_high_rir_finger = False
+        has_volume_or_str = False
+        day_failed_sets = 0
 
         recent_3d_pe = sum(1 for pd in pe_dates_hist if 1 <= (d_obj - pd).days <= 3)
 
@@ -2628,9 +2853,13 @@ def compute_daily_battery(
                 day_f_drain += 2.0
                 day_n_drain += 1.0
                 continue
+            hard_climb_count += 1
             drill = str(c.get("drill_type") or "")
             ending = str(c.get("session_ending") or "")
-            dur = _clamp(float(c.get("duration_min") or c.get("arc_minutes") or (45.0 if stype == "Strength" else 65.0)), 15.0, 180.0)
+            wall_angle = str(c.get("wall_angle") or "").lower()
+            steep_mult = 1.20 if ("steep" in wall_angle or "overhang" in wall_angle or "30" in wall_angle) else 1.0
+            sets_cnt = float(c.get("sets_count") or 0)
+            dur_raw = _clamp(float(c.get("duration_min") or c.get("arc_minutes") or (45.0 if stype == "Strength" else 65.0)), 15.0, 180.0)
             rpe = _clamp(float(c.get("rpe") or (5.5 if stype == "Endurance" else 7.5)), 2.0, 10.0)
             pump = _clamp(
                 float(
@@ -2640,20 +2869,36 @@ def compute_daily_battery(
                 1.0,
                 10.0,
             )
-            srpe = dur * rpe
+            is_pe = stype == "Power Endurance" or drill in PE_DRILLS
+            failed_sets = _count_failed_sets(c, is_pe=is_pe, rpe=rpe, pump=pump)
+            day_failed_sets += failed_sets
+            eff_dur = max(dur_raw, min(150.0, sets_cnt * 15.0)) if (is_pe and sets_cnt > 0) else dur_raw
+            srpe = eff_dur * rpe
             srpe_events.append((d_obj, srpe))
 
             pump_mult = 0.65 + 0.08 * pump + (0.28 if pump >= 8.0 else 0.0) + (0.20 if pump >= 9.5 else 0.0)
-            is_pe = stype == "Power Endurance" or drill in ("double_laps", "spray_circuit", "routes_2x4")
             if is_pe:
-                pillar_f = 1.20
+                pillar_f = 1.22
                 day_pe_seen = True
             elif stype == "Strength":
-                pillar_f = 0.82
+                pillar_f = 0.85
+                has_volume_or_str = True
             else:
-                pillar_f = 0.72 if pump <= 4.5 else 0.95
+                pillar_f = 0.72 if pump <= 4.5 else 0.96
+                if srpe >= 300.0 or eff_dur >= 60.0:
+                    has_volume_or_str = True
 
-            fail_pen = 6.0 if (ending == "Fell / Exhausted" or rpe >= 9.5 or pump >= 9.5) else 0.0
+            exhausted = ending == "Fell / Exhausted" or rpe >= 9.5 or pump >= 9.5
+            if exhausted or failed_sets >= 2:
+                fail_pen_f = 10.0 + min(8.0, failed_sets * 2.5)
+                fail_pen_n = 6.0 + min(6.0, failed_sets * 1.5)
+            elif failed_sets == 1:
+                fail_pen_f = 4.0
+                fail_pen_n = 2.5
+            else:
+                fail_pen_f = 0.0
+                fail_pen_n = 0.0
+
             hr_avg = c.get("watch_hr_avg")
             hr_pen = (
                 4.0
@@ -2667,14 +2912,14 @@ def compute_daily_battery(
                 else 0.0
             )
             pe_stack_mult = 1.25 if (is_pe and recent_3d_pe >= 1) else 1.0
-            c_f_imp = _clamp((18.0 * (srpe / 600.0) * pump_mult * pillar_f + fail_pen + hr_pen) * pe_stack_mult, 6.0, 52.0)
+            c_f_imp = _clamp((18.0 * (srpe / 600.0) * pump_mult * pillar_f + fail_pen_f + hr_pen) * pe_stack_mult, 6.0, 62.0)
 
             if stype == "Strength":
-                c_n_imp = _clamp(20.0 * (rpe / 8.0), 12.0, 30.0)
+                c_n_imp = _clamp(20.0 * (rpe / 8.0) * steep_mult + fail_pen_n * 0.5, 12.0, 32.0)
             elif is_pe:
-                c_n_imp = _clamp(10.0 * (rpe / 8.0), 6.0, 15.0)
+                c_n_imp = _clamp(13.5 * (rpe / 8.0) * steep_mult + fail_pen_n, 8.0, 26.0)
             else:
-                c_n_imp = 4.5
+                c_n_imp = _clamp(5.0 + 8.0 * (srpe / 600.0) * steep_mult, 4.5, 18.0)
 
             if c.get("feeling_strong") is not None:
                 fv = int(c["feeling_strong"])
@@ -2691,9 +2936,15 @@ def compute_daily_battery(
 
         for f in f_rows:
             proto = str(f.get("protocol_type") or "pickup_block")
+            if proto == "submax_tendon_pulls":
+                srpe_events.append((d_obj, 25.0))
+                day_f_drain += 2.0
+                day_n_drain += 4.0
+                continue
+            hard_finger_count += 1
             pct = f.get("pct_bw")
             hist = [pv for pd, pv in proto_pct_hist.get(proto, []) if (d_obj - pd).days <= 60]
-            ref_pct = max(hist) if hist else (44.0 if proto == "pickup_block" else 100.0)
+            ref_pct = max(hist) if hist else (44.0 if proto in ("pickup_block", "dynamic_finger_curls") else 100.0)
             if pct is not None:
                 proto_pct_hist.setdefault(proto, []).append((d_obj, float(pct)))
 
@@ -2703,19 +2954,26 @@ def compute_daily_battery(
             vol = _clamp((sets_v * reps_v) / 12.0, 0.35, 1.6)
             rirs = [float(x) for x in (f.get("rir_left"), f.get("rir_right")) if x is not None]
             min_rir = min(rirs) if rirs else 1.5
+            if min_rir <= 1.0:
+                has_high_rir_finger = True
             if min_rir <= 0.5:
                 rir_mult = 1.42
             elif min_rir <= 1.0:
-                rir_mult = 1.20
+                rir_mult = 1.22
             elif min_rir <= 2.0:
                 rir_mult = 0.92
             else:
                 rir_mult = 0.68
 
             edge = f.get("edge_mm")
-            edge_mult = 1.12 if (edge is not None and float(edge) <= 8.0) else (1.0 if (edge is None or float(edge) <= 12.0) else 0.85)
-            f_n_imp = _clamp(21.0 * (rel ** 1.5) * vol * rir_mult * edge_mult, 5.0, 36.0)
-            f_f_imp = _clamp(0.28 * f_n_imp, 2.0, 10.0)
+            edge_mult = 1.12 if (edge is not None and float(edge) <= 8.0 and float(edge) > 0) else (1.0 if (edge is None or float(edge) <= 12.0) else 0.88)
+            base_imp = 21.0 * (rel ** 1.5) * vol * rir_mult * edge_mult
+            if proto in HYPERTROPHY_FINGER_PROTOCOLS:
+                f_f_imp = _clamp(0.85 * base_imp, 8.0, 28.0)
+                f_n_imp = _clamp(0.60 * base_imp, 6.0, 22.0)
+            else:
+                f_n_imp = _clamp(base_imp, 6.0, 38.0)
+                f_f_imp = _clamp(0.32 * f_n_imp, 3.0, 12.0)
             if f.get("feeling_strong") is not None:
                 fv = int(f["feeling_strong"])
                 rated_feel_events.append((d_obj, fv))
@@ -2726,12 +2984,48 @@ def compute_daily_battery(
             day_f_drain += f_f_imp
             day_n_drain += f_n_imp
 
-        forearm_fatigue = min(88.0, forearm_fatigue + day_f_drain)
-        finger_fatigue = min(85.0, finger_fatigue + day_n_drain)
+        # 4. Non-linear same-day compound stacking penalty
+        compound_overload = False
+        overload_label: str | None = None
+        if hard_finger_count >= 1 and hard_climb_count >= 2:
+            compound_overload = True
+            day_f_drain = day_f_drain * 1.32 + 8.0
+            day_n_drain = day_n_drain * 1.25 + 6.0
+            overload_label = "Triple Stack Overload (Finger + Volume + Climbing PE)"
+        elif hard_climb_count >= 2 and (has_volume_or_str or day_pe_seen):
+            compound_overload = True
+            day_f_drain = day_f_drain * 1.25 + 6.0
+            day_n_drain = day_n_drain * 1.20 + 5.0
+            overload_label = "Stacked Climbing Overload (Multi-Block Session)"
+        elif hard_finger_count >= 1 and has_high_rir_finger and (day_pe_seen or day_failed_sets >= 2):
+            compound_overload = True
+            day_f_drain = day_f_drain * 1.20 + 5.0
+            day_n_drain = day_n_drain * 1.18 + 5.0
+            overload_label = "High-Load Finger (RIR≤1) + Power Endurance Overload"
 
-        f_evening = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 12.0, 100.0)))
-        n_evening = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 15.0, 100.0)))
-        evening_battery = _bottleneck_battery_score(s_score, f_evening, n_evening)
+        # 5. Same-day systemic / CNS exertion drain
+        day_total_strain = day_f_drain + 0.8 * day_n_drain
+        if not day_has_workout:
+            sys_exertion_drain = 0.0
+        elif day_total_strain <= 48.0 and not compound_overload:
+            sys_exertion_drain = _clamp((day_total_strain - 18.0) * 0.25, 0.0, 7.0)
+        else:
+            sys_exertion_drain = _clamp(
+                7.0
+                + max(0.0, day_total_strain - 48.0) * 0.35
+                + (6.0 if compound_overload else 0.0)
+                + (4.0 if day_failed_sets >= 2 else 0.0),
+                8.0,
+                32.0,
+            )
+
+        forearm_fatigue = min(100.0, forearm_fatigue + day_f_drain)
+        finger_fatigue = min(100.0, finger_fatigue + day_n_drain)
+
+        f_evening = int(round(_clamp(100.0 - forearm_fatigue - acwr_pen - feel_pen_f + fc_mod_f, 8.0, 100.0)))
+        n_evening = int(round(_clamp(100.0 - finger_fatigue - 0.5 * acwr_pen - feel_pen_n + fc_mod_n, 10.0, 100.0)))
+        s_evening = int(round(_clamp(s_morning - sys_exertion_drain, 18.0, 100.0)))
+        evening_battery = _bottleneck_battery_score(s_evening, f_evening, n_evening)
         workout_drain = max(0, morning_battery - evening_battery) if day_has_workout else 0
 
         ver_status, ver_label, ver_detail = _evaluate_watch_verification(
@@ -2740,17 +3034,22 @@ def compute_daily_battery(
 
         # Historical days display morning readiness; today reflects workout drain if already trained today
         display_score = evening_battery if (d_str == today_iso and day_has_workout) else morning_battery
+        display_s = s_evening if (d_str == today_iso and day_has_workout) else s_morning
         display_f = f_evening if (d_str == today_iso and day_has_workout) else f_morning
         display_n = n_evening if (d_str == today_iso and day_has_workout) else n_morning
         zone, zone_label, zone_color = _battery_zone(display_score)
 
         limiting_key, limiting_label, limiting_val = min(
             [
-                ("systemic", "Autonomic & Sleep", s_score),
+                ("systemic", "Autonomic & Sleep", display_s),
                 ("forearm", "Forearm & Pump", display_f),
                 ("finger", "Finger & Power", display_n),
             ],
             key=lambda item: item[2],
+        )
+
+        active_overload_note = overload_label if (d_str == today_iso and day_has_workout) else (
+            f"Recovering from yesterday: {prev_overload_label}" if (dt_days == 1 and cns_carryover > 0 and prev_overload_label) else overload_label
         )
 
         pt = {
@@ -2760,9 +3059,13 @@ def compute_daily_battery(
             "evening_score": evening_battery,
             "overnight_recharge_pct": overnight_recharge,
             "workout_drain_pct": workout_drain,
-            "systemic": s_score,
+            "systemic": display_s,
             "forearm": display_f,
             "finger": display_n,
+            "compound_overload": compound_overload,
+            "overload_label": active_overload_note,
+            "sys_exertion_drain": round(sys_exertion_drain, 1),
+            "cns_carryover": cns_carryover,
             "zone": zone,
             "zone_label": zone_label,
             "zone_color": zone_color,
@@ -2785,6 +3088,8 @@ def compute_daily_battery(
 
         prev_date_obj = d_obj
         prev_evening_battery = evening_battery
+        prev_sys_exertion_drain = sys_exertion_drain
+        prev_overload_label = overload_label
 
     today_pt = by_date.get(today_iso) or day_points[-1]
     days_since_watch = (
@@ -2852,6 +3157,15 @@ def compute_daily_battery(
                     else f"Estimated from 60d Watch baseline ({days_since_watch}d ago) + check-in"
                     if days_since_watch is not None
                     else "Estimated from check-in & baseline"
+                )
+                + (
+                    f" · CNS exertion −{round(today_pt['sys_exertion_drain'])}%"
+                    if (today_pt["has_workout"] and (today_pt.get("sys_exertion_drain") or 0) >= 8)
+                    else (
+                        f" · Residual CNS load −{today_pt['cns_carryover']}%"
+                        if (today_pt.get("cns_carryover") or 0) > 0
+                        else ""
+                    )
                 ),
             },
             {
@@ -2862,6 +3176,7 @@ def compute_daily_battery(
                 "detail": (
                     f"ACWR load ratio {today_pt['acwr']:.2f}"
                     + (f" · Workout drain −{today_pt['workout_drain_pct']}%" if today_pt["workout_drain_pct"] > 0 else "")
+                    + (f" · {today_pt['overload_label']}" if today_pt.get("overload_label") else "")
                 ),
             },
             {
@@ -3037,6 +3352,8 @@ def get_dashboard_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "travel_mode": priorities["travel_mode"],
         "jetlag_status": priorities["jetlag_status"],
         "finger_priority": priorities["finger_priority"],
+        "travel_swaps_by_session": priorities["travel_swaps_by_session"],
+        "climbing_holiday": get_climbing_holiday_config(conn),
         "health": health,
         "recovery_insights": recovery_insights,
         "daily_battery": {

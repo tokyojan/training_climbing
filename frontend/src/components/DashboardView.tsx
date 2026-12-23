@@ -10,9 +10,10 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { findMethodMeta } from '../lib/methodCatalog';
-import type { DashboardPayload } from '../types';
+import type { DashboardPayload, ProgramSession } from '../types';
 import { BevelTrendsPanel } from './BevelTrendsPanel';
 import { DailyBatteryCard } from './DailyBatteryCard';
+import { TravelModeCard } from './TravelModeCard';
 
 interface DashboardViewProps {
   data: DashboardPayload;
@@ -20,6 +21,7 @@ interface DashboardViewProps {
   onGoToProgram: () => void;
   onOpenSync?: () => void;
   onRefresh?: () => Promise<void>;
+  onLogSession?: (ps: ProgramSession) => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -28,8 +30,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onGoToProgram,
   onOpenSync,
   onRefresh,
+  onLogSession,
 }) => {
-  const { kpis, alerts, watch_reminder, health, recovery_insights, daily_battery, weekly, today_suggestion, recent_climbing, recent_finger } = data;
+  const {
+    kpis,
+    alerts,
+    watch_reminder,
+    travel_mode,
+    jetlag_status,
+    finger_priority,
+    travel_swaps_by_session,
+    health,
+    recovery_insights,
+    daily_battery,
+    weekly,
+    today_suggestion,
+    recent_climbing,
+    recent_finger,
+  } = data;
   const latestHealth = health.latest;
   const baselines = health.baselines;
 
@@ -237,6 +255,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       )}
 
       {/* Re-engineered Recovery & Sleep Intelligence View */}
+      {travel_mode && jetlag_status && finger_priority && (
+        <TravelModeCard
+          travelMode={travel_mode}
+          jetlagStatus={jetlag_status}
+          fingerPriority={finger_priority}
+          thisWeekSessions={today_suggestion?.this_week_sessions || []}
+          travelSwapsBySession={travel_swaps_by_session}
+          onRefresh={async () => {
+            if (onRefresh) await onRefresh();
+          }}
+          onLogSession={onLogSession}
+        />
+      )}
+
       <BevelTrendsPanel
         series={health.series}
         baselines={baselines}

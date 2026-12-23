@@ -20,8 +20,10 @@ from pydantic import BaseModel, Field
 
 from app.ai_coach import (
     COACH_MODES,
+    apply_holiday_macro_plan,
     apply_program_adaptation,
     build_coach_context_pack,
+    build_holiday_macro_plan_preview,
     get_agy_status,
     parse_thecrag_url_metadata,
     propose_program_adaptation,
@@ -255,6 +257,10 @@ class DailyCheckinUpsertRequest(BaseModel):
     notes: str | None = None
 
 
+class SessionBatchCreate(BaseModel):
+    entries: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class TravelModeUpdateRequest(BaseModel):
     enabled: bool | None = None
     destination: str | None = None
@@ -268,6 +274,7 @@ class ClimbingHolidayRequest(BaseModel):
     location: str = ""
     start_date: str = ""
     end_date: str = ""
+    climbing_rhythm: str = "two_on_one_off"
     effective_climbing_days: int = 5
     jetlag_on_arrival: bool = False
     target_onsight_grade: str = "6a+–6b+"
@@ -278,6 +285,11 @@ class ClimbingHolidayRequest(BaseModel):
     has_portable_block: bool = True
     extra_notes: str = ""
     model: str = "carbon_high"
+
+
+class HolidayApplyPlanRequest(BaseModel):
+    holiday_config: dict[str, Any] = Field(default_factory=dict)
+    proposed_weeks: list[dict[str, Any]] | None = None
 
 
 @app.get("/api/healthcheck")
@@ -372,6 +384,41 @@ def api_create_climbing(payload: ClimbingSessionCreate) -> dict[str, Any]:
         _retroactively_backfill_watch_on_sessions(conn)
         write_shared_iphone_bundle(conn)
     return {"saved": len(c_rows), "external_id": c_rows[0]["external_id"]}
+
+
+@app.post("/api/session-batch")
+def api_create_session_batch(req: SessionBatchCreate) -> dict[str, Any]:
+    if not req.entries:
+        raise HTTPException(status_code=400, detail="entries list cannot be empty")
+    normalized_entries: list[dict[str, Any]] = []
+    for raw in req.entries:
+        item = dict(raw)
+        item["id"] = item.get("id") or f"web-{uuid.uuid4().hex[:10]}"
+        normalized_entries.append(item)
+    f_rows, c_rows = parse_pwa_payload(normalized_entries)
+    with db_session(DEFAULT_DB_PATH) as conn:
+        for row in f_rows:
+            conn.execute(
+                "DELETE FROM deleted_pwa_sessions WHERE external_id = ?",
+                (row["external_id"],),
+            )
+        for row in c_rows:
+            conn.execute(
+                "DELETE FROM deleted_pwa_sessions WHERE external_id = ?",
+                (row["external_id"],),
+            )
+        if f_rows:
+            upsert_finger_sessions(conn, f_rows)
+        if c_rows:
+            upsert_climbing_sessions(conn, c_rows)
+        mark_matching_program_sessions(conn, normalized_entries)
+        _retroactively_backfill_watch_on_sessions(conn)
+        write_shared_iphone_bundle(conn)
+    return {
+        "saved_finger": len(f_rows),
+        "saved_climbing": len(c_rows),
+        "external_ids": [r["external_id"] for r in f_rows + c_rows],
+    }
 
 
 @app.delete("/api/pwa-entry/{entry_id}")
@@ -817,8 +864,36 @@ def api_update_holiday(req: ClimbingHolidayRequest) -> dict[str, Any]:
     with db_session(DEFAULT_DB_PATH) as conn:
         payload = req.model_dump(exclude={"model"})
         cfg = save_climbing_holiday_config(conn, payload)
+        write_shared_iphone_bundle(conn)
         preview = parse_thecrag_url_metadata(cfg.get("thecrag_url", ""), fetch_live=False)
         return {"config": cfg, "crag_preview": preview}
+
+
+@app.post("/api/holiday/preview-plan")
+def api_preview_holiday_plan(req: ClimbingHolidayRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        payload = req.model_dump(exclude={"model"})
+        cfg = save_climbing_holiday_config(conn, payload) if payload.get("start_date") else get_climbing_holiday_config(conn)
+        try:
+            return build_holiday_macro_plan_preview(conn, cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/holiday/apply-plan")
+def api_apply_holiday_plan(req: HolidayApplyPlanRequest) -> dict[str, Any]:
+    with db_session(DEFAULT_DB_PATH) as conn:
+        cfg = (
+            save_climbing_holiday_config(conn, req.holiday_config)
+            if req.holiday_config
+            else get_climbing_holiday_config(conn)
+        )
+        try:
+            res = apply_holiday_macro_plan(conn, cfg, proposed_weeks=req.proposed_weeks)
+            write_shared_iphone_bundle(conn)
+            return res
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/holiday/analyze")

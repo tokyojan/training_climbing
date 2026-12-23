@@ -225,6 +225,10 @@ export const App: React.FC = () => {
                 onGoToProgram={() => setTab('program')}
                 onOpenSync={() => setSyncOpen(true)}
                 onRefresh={() => refreshAll(true)}
+                onLogSession={(ps) => {
+                  setPreselectedSession(ps);
+                  setTab('logger');
+                }}
               />
             )}
             {tab === 'program' && (
@@ -234,6 +238,8 @@ export const App: React.FC = () => {
                   setTab('logger');
                 }}
                 onOpenSync={() => setSyncOpen(true)}
+                onOpenOverview={() => setTab('overview')}
+                onProgramUpdated={() => void refreshAll(true)}
               />
             )}
             {tab === 'coach' && (

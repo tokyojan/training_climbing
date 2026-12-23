@@ -1,5 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarRange,
+  ChevronDown,
+  ChevronUp,
   Compass,
   ExternalLink,
   Loader2,
@@ -10,6 +13,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { saveHolidayConfig } from '../lib/offlineStore';
 import type {
   AdaptPreview,
   ClimbingHolidayConfig,
@@ -20,10 +24,12 @@ import type {
 } from '../types';
 import { AdaptationPreviewCard } from './AdaptationPreviewCard';
 import { MarkdownContent } from './MarkdownContent';
+import { StructuredDateSelect } from './TravelModeCard';
 
 interface ClimbingHolidayPanelProps {
   coachStatus: CoachStatus | null;
   onProgramUpdated?: () => Promise<void>;
+  collapsible?: boolean;
 }
 
 const ROUTE_STYLE_OPTIONS = [
@@ -34,11 +40,20 @@ const ROUTE_STYLE_OPTIONS = [
   'Bouldery Cruxes',
 ];
 
+const RHYTHM_OPTIONS: Array<{ value: NonNullable<ClimbingHolidayConfig['climbing_rhythm']>; label: string }> = [
+  { value: 'two_on_one_off', label: '2 days on / 1 rest day' },
+  { value: 'every_day_light', label: 'Climb every day (light pacing)' },
+  { value: 'one_on_one_off', label: '1 day on / 1 rest day' },
+  { value: 'ai_paces', label: 'Let AI pace rest days' },
+];
+
 const DEFAULT_CONFIG: ClimbingHolidayConfig = {
   thecrag_url: '',
   location: '',
   start_date: '',
   end_date: '',
+  climbing_rhythm: 'two_on_one_off',
+  stay_days: null,
   effective_climbing_days: 5,
   jetlag_on_arrival: false,
   target_onsight_grade: '6a+–6b+',
@@ -49,6 +64,25 @@ const DEFAULT_CONFIG: ClimbingHolidayConfig = {
   has_portable_block: true,
   extra_notes: '',
 };
+
+function computeStayPreview(startDate: string, endDate: string, rhythm: string): { stayDays: number | null; climbingDays: number | null } {
+  if (!startDate || !endDate || !/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) {
+    return { stayDays: null, climbingDays: null };
+  }
+  const sd = new Date(`${startDate}T00:00:00Z`).getTime();
+  const ed = new Date(`${endDate}T00:00:00Z`).getTime();
+  if (ed < sd) return { stayDays: null, climbingDays: null };
+  const stayDays = Math.max(1, Math.min(60, Math.round((ed - sd) / 86400000) + 1));
+  const climbingDays =
+    rhythm === 'every_day_light'
+      ? stayDays
+      : rhythm === 'one_on_one_off'
+      ? Math.max(1, Math.ceil(stayDays / 2))
+      : rhythm === 'ai_paces'
+      ? Math.max(1, Math.round(stayDays * 0.68))
+      : Math.max(1, Math.ceil((stayDays * 2) / 3));
+  return { stayDays, climbingDays: Math.min(stayDays, climbingDays) };
+}
 
 function extractSlugLocation(rawUrl: string): string {
   try {
@@ -71,12 +105,16 @@ function extractSlugLocation(rawUrl: string): string {
 export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
   coachStatus,
   onProgramUpdated,
+  collapsible = false,
 }) => {
   const [cfg, setCfg] = useState<ClimbingHolidayConfig>(DEFAULT_CONFIG);
+  const [expanded, setExpanded] = useState<boolean>(!collapsible);
   const [cragPreview, setCragPreview] = useState<CragPreview | null>(null);
   const [selectedModel, setSelectedModel] = useState<string>('carbon_high');
   const [report, setReport] = useState<CoachConversation | null>(null);
   const [saving, setSaving] = useState(false);
+  const [previewingMacro, setPreviewingMacro] = useState(false);
+  const [macroMode, setMacroMode] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [progress, setProgress] = useState<StreamProgressState | null>(null);
   const [elapsedTick, setElapsedTick] = useState(0);
@@ -87,17 +125,34 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
   const [err, setErr] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
+  const stayCalc = useMemo(
+    () => computeStayPreview(cfg.start_date, cfg.end_date, cfg.climbing_rhythm || 'two_on_one_off'),
+    [cfg.start_date, cfg.end_date, cfg.climbing_rhythm]
+  );
+
+  const daysUntilTrip = useMemo(() => {
+    if (!cfg.start_date || !/^\d{4}-\d{2}-\d{2}$/.test(cfg.start_date)) return null;
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const targetUtc = new Date(`${cfg.start_date}T00:00:00Z`).getTime();
+    return Math.round((targetUtc - todayUtc) / 86400000);
+  }, [cfg.start_date]);
+
   useEffect(() => {
     api
       .getHoliday()
       .then((res) => {
-        if (res.config) setCfg(res.config);
+        if (res.config) {
+          setCfg(res.config);
+          saveHolidayConfig(res.config);
+          if (collapsible && !res.config.start_date) setExpanded(true);
+        }
         setCragPreview(res.crag_preview || null);
         setReport(res.latest_report || null);
       })
       .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
     return () => abortRef.current?.abort();
-  }, []);
+  }, [collapsible]);
 
   useEffect(() => {
     if (!analyzing) {
@@ -146,12 +201,34 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
     try {
       const res = await api.saveHoliday(cfg);
       setCfg(res.config);
+      saveHolidayConfig(res.config);
       setCragPreview(res.crag_preview);
-      setMsg('Climbing holiday details saved.');
+      setMsg(
+        res.config.start_date
+          ? 'Trip target saved — Overview countdown updated! Click "Preview & Rebuild Plan to Trip" to re-anchor your weekly program.'
+          : 'Climbing holiday details saved.'
+      );
+      if (onProgramUpdated) await onProgramUpdated();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handlePreviewMacroPlan = async () => {
+    setPreviewingMacro(true);
+    setErr(null);
+    setMsg(null);
+    try {
+      const preview = await api.previewHolidayPlan(cfg);
+      setMacroMode(true);
+      setAdaptPreview(preview);
+      setExpanded(true);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPreviewingMacro(false);
     }
   };
 
@@ -254,13 +331,25 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
     setApplyingPlan(true);
     setErr(null);
     try {
-      const res = await api.applyProgramAdaptation({
-        proposed_weeks: adaptPreview.proposed_weeks,
-        summary: `Climbing Holiday Plan: ${cfg.location || 'Crag Trip'}`,
-        model_used: adaptPreview.model_used,
-      });
-      setAdaptPreview(null);
-      setMsg(`Applied ${res.sessions_updated} sessions across ${res.weeks_updated} week(s) to My Program.`);
+      if (macroMode) {
+        const res = await api.applyHolidayPlan({
+          holiday_config: cfg,
+          proposed_weeks: adaptPreview.proposed_weeks,
+        });
+        setAdaptPreview(null);
+        setMacroMode(false);
+        setMsg(
+          `Rebuilt ${res.applied_weeks} week(s) (${res.applied_sessions} sessions) around ${cfg.location || 'your trip'}. Backup saved for Undo.`
+        );
+      } else {
+        const res = await api.applyProgramAdaptation({
+          proposed_weeks: adaptPreview.proposed_weeks,
+          summary: `Climbing Holiday Plan: ${cfg.location || 'Crag Trip'}`,
+          model_used: adaptPreview.model_used,
+        });
+        setAdaptPreview(null);
+        setMsg(`Applied ${res.sessions_updated} sessions across ${res.weeks_updated} week(s) to My Program.`);
+      }
       if (onProgramUpdated) await onProgramUpdated();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -270,28 +359,70 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="rounded-2xl border border-amber-500/25 bg-[#111827] p-5 space-y-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h3 className="flex items-center gap-2 text-base font-semibold text-white">
+            <h3 className="flex flex-wrap items-center gap-2 text-base font-semibold text-white">
               <Sun className="h-5 w-5 text-amber-400" />
-              Climbing Holiday Mode (Crag Trip Planner)
+              Climbing Holiday Mode (Plan Anchor)
+              {cfg.start_date && (
+                <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                  {cfg.location || 'Trip'} · {cfg.start_date}
+                  {daysUntilTrip !== null ? ` (${daysUntilTrip >= 0 ? `${daysUntilTrip}d away` : 'past'})` : ''}
+                </span>
+              )}
             </h3>
-            <p className="mt-0.5 text-xs text-slate-400">
-              Paste your theCrag link, stay duration, and target grades. The AI Coach pairs area style with your real Endurance, Finger %BW, Battery, and jet-lag pacing.
-            </p>
+            {!expanded && (
+              <p className="mt-0.5 text-xs text-slate-400">
+                {cfg.start_date
+                  ? `${stayCalc.stayDays ? `${stayCalc.stayDays}d stay (~${stayCalc.climbingDays}d climbing)` : 'Configured'} · OS ${cfg.target_onsight_grade} / RP ${cfg.target_redpoint_grade}`
+                  : 'Set your target trip dates and route styles to dynamically anchor your whole training plan.'}
+              </p>
+            )}
+            {expanded && (
+              <p className="mt-0.5 text-xs text-slate-400">
+                Your trip dates dynamically drive your countdown, Build → De-load → Specificity → Taper wave, and AI Coach goal memory.
+              </p>
+            )}
           </div>
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={saving}
-            className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-          >
-            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            Save Trip Details
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {cfg.start_date && (
+              <button
+                type="button"
+                onClick={handlePreviewMacroPlan}
+                disabled={previewingMacro || saving}
+                className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                {previewingMacro ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CalendarRange className="h-3.5 w-3.5" />}
+                Preview &amp; Rebuild Plan to Trip
+              </button>
+            )}
+            {expanded && (
+              <button
+                type="button"
+                onClick={handleSave}
+                disabled={saving}
+                className="flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                Save Trip Target
+              </button>
+            )}
+            {collapsible && (
+              <button
+                type="button"
+                onClick={() => setExpanded((v) => !v)}
+                className="flex items-center gap-1 rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-2 text-xs text-slate-300 hover:text-white"
+              >
+                {expanded ? 'Hide' : 'Edit Trip'}
+                {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+            )}
+          </div>
         </div>
+
+        {expanded && (<>
 
         {/* Trip & theCrag inputs */}
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -342,40 +473,54 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
             />
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <StructuredDateSelect
+              label="Start Date"
+              value={cfg.start_date || null}
+              showQuickChips
+              quickPreset="future"
+              onChange={(iso) => setCfg((prev) => ({ ...prev, start_date: iso || '' }))}
+            />
+            <StructuredDateSelect
+              label="End Date"
+              value={cfg.end_date || null}
+              showQuickChips
+              quickPreset="future"
+              onChange={(iso) => setCfg((prev) => ({ ...prev, end_date: iso || '' }))}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">Start Date</label>
-              <input
-                type="date"
-                value={cfg.start_date}
-                onChange={(e) => setCfg((prev) => ({ ...prev, start_date: e.target.value }))}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">End Date</label>
-              <input
-                type="date"
-                value={cfg.end_date}
-                onChange={(e) => setCfg((prev) => ({ ...prev, end_date: e.target.value }))}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">Climbing Days</label>
-              <input
-                type="number"
-                min={1}
-                max={30}
-                value={cfg.effective_climbing_days}
+              <label className="mb-1 block text-xs font-medium text-slate-300">Climbing Rhythm</label>
+              <select
+                value={cfg.climbing_rhythm || 'two_on_one_off'}
                 onChange={(e) =>
                   setCfg((prev) => ({
                     ...prev,
-                    effective_climbing_days: Math.max(1, Math.min(30, Number(e.target.value) || 1)),
+                    climbing_rhythm: e.target.value as ClimbingHolidayConfig['climbing_rhythm'],
                   }))
                 }
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100"
-              />
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
+              >
+                {RHYTHM_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-end">
+              <div className="w-full rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs text-slate-300">
+                {stayCalc.stayDays ? (
+                  <span>
+                    <strong className="text-amber-300">{stayCalc.stayDays} days</strong> total stay → ~
+                    <strong className="text-emerald-300">{stayCalc.climbingDays} days</strong> on rock
+                  </span>
+                ) : (
+                  <span className="text-slate-500">Pick Start &amp; End dates to calculate stay length</span>
+                )}
+              </div>
             </div>
           </div>
 
@@ -403,9 +548,14 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
           </div>
         </div>
 
-        {/* Route Styles */}
+        {/* Route Styles (Personal Target) */}
         <div>
-          <label className="mb-1.5 block text-xs font-medium text-slate-300">Route Styles</label>
+          <label className="mb-0.5 block text-xs font-medium text-slate-300">
+            Styles You Want to Climb (Training Target)
+          </label>
+          <p className="mb-2 text-[11px] text-slate-500">
+            Drives your pre-trip training blocks; AI separately checks what styles exist at the crag from your theCrag link.
+          </p>
           <div className="flex flex-wrap gap-2">
             {ROUTE_STYLE_OPTIONS.map((style) => {
               const active = cfg.route_styles.includes(style);
@@ -548,6 +698,7 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
             </div>
           </div>
         </div>
+        </>)}
 
         {msg && (
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
@@ -560,6 +711,19 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Macro Rebuild Plan Preview (1-click holiday wave) */}
+      {adaptPreview && macroMode && (
+        <AdaptationPreviewCard
+          preview={adaptPreview}
+          applying={applyingPlan}
+          onApply={handleApplyPlan}
+          onDiscard={() => {
+            setAdaptPreview(null);
+            setMacroMode(false);
+          }}
+        />
+      )}
 
       {/* Live Streaming Progress */}
       {analyzing && progress && (
@@ -604,7 +768,7 @@ export const ClimbingHolidayPanel: React.FC<ClimbingHolidayPanelProps> = ({
             </button>
           </div>
           <MarkdownContent content={report.response_markdown} />
-          {adaptPreview && (
+          {adaptPreview && !macroMode && (
             <AdaptationPreviewCard
               preview={adaptPreview}
               applying={applyingPlan}

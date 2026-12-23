@@ -96,10 +96,13 @@ def ensure_shared_icloud_inbox(conn: sqlite3.Connection) -> tuple[Path | None, s
 
 
 def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build combined program + recent Apple Watch health + check-ins + battery + travel bundle for iPhone sync."""
+    """Build combined program + recent Apple Watch health + check-ins + battery + travel + holiday bundle for iPhone sync."""
     from app.analytics import (
+        compute_climbing_with_watch,
         compute_daily_battery,
         compute_health_readiness_series,
+        enrich_finger_sessions,
+        get_climbing_holiday_config,
         get_program_payload,
         get_travel_mode_config,
     )
@@ -108,6 +111,9 @@ def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
     health = compute_health_readiness_series(conn, limit=45)
     battery = compute_daily_battery(conn)
     travel_mode = get_travel_mode_config(conn)
+    holiday_cfg = get_climbing_holiday_config(conn)
+    climbing = compute_climbing_with_watch(conn)
+    finger = enrich_finger_sessions(conn)
     compact_days = [
         {
             "date": r["date"],
@@ -146,6 +152,9 @@ def build_iphone_bundle_payload(conn: sqlite3.Connection) -> dict[str, Any]:
         "daily_checkins": checkin_rows,
         "daily_battery": compact_battery,
         "travel_mode": travel_mode,
+        "climbing_holiday": holiday_cfg,
+        "recent_climbing": (climbing.get("sessions") or [])[-20:][::-1],
+        "recent_finger": [f for f in (finger or []) if f.get("protocol_type") != "rest_skip"][-20:][::-1],
     }
 
 
@@ -256,7 +265,13 @@ def _ingest_text_note(
         counts["climbing"] += upsert_climbing_sessions(conn, parsed.sessions)
         counts["schedule"] += upsert_planned_schedule(conn, parsed.schedule)
         counts["pump_scale"] += upsert_pump_scale(conn, parsed.pump_scale)
-        seed_coach_memory_if_empty(conn, parsed.memory_items + TRAINING_PRINCIPLES)
+        from app.analytics import get_climbing_holiday_config
+
+        holiday_cfg = get_climbing_holiday_config(conn)
+        mem_items = parsed.memory_items + TRAINING_PRINCIPLES
+        if holiday_cfg.get("start_date"):
+            mem_items = [(c, txt) for c, txt in mem_items if c != "goal"]
+        seed_coach_memory_if_empty(conn, mem_items)
         climbing_finger_days.update(parsed.climbing_finger_days)
 
         existing_prog_cnt = conn.execute("SELECT COUNT(*) FROM program_weeks").fetchone()[0]

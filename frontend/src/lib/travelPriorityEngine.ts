@@ -130,10 +130,14 @@ export function computeClientFingerAndJetlagStatus(input: {
   const { entries, travelMode, targetDate } = input;
   const refDate = targetDate.slice(0, 10);
 
-  // 1. Jet-Lag 7-day window
+  // 1. Jet-Lag 7-day window (ignore corrupted/intermediate years < 2020)
   const candidates: Array<{ date: string; source: string }> = [];
-  if (travelMode.international_arrival_date && travelMode.international_arrival_date <= refDate) {
-    candidates.push({ date: travelMode.international_arrival_date.slice(0, 10), source: 'travel_mode' });
+  if (travelMode.international_arrival_date) {
+    const arrClean = travelMode.international_arrival_date.slice(0, 10);
+    const yr = Number(arrClean.slice(0, 4));
+    if (/^\d{4}-\d{2}-\d{2}$/.test(arrClean) && yr >= 2020 && yr <= 2100 && arrClean <= refDate) {
+      candidates.push({ date: arrClean, source: 'travel_mode' });
+    }
   }
   const jetlagRe = /\bjet[- ]?lag\b/i;
   for (const e of entries) {

@@ -268,6 +268,23 @@ def build_coach_context_pack(conn: sqlite3.Connection, compact: bool = False) ->
         finger_sessions=finger,
         program_sessions=program.get("today_suggestion", {}).get("this_week_sessions", []),
     )
+    from app.analytics import get_climbing_holiday_config
+
+    h_cfg = get_climbing_holiday_config(conn)
+    if h_cfg.get("start_date") or h_cfg.get("location"):
+        r_styles = ", ".join(h_cfg.get("route_styles") or []) or "Mixed sport climbing"
+        lines.append("\n## ACTIVE CLIMBING HOLIDAY TARGET")
+        lines.append(
+            f"- Destination: **{h_cfg.get('location') or 'TBD'}** | Dates: `{h_cfg.get('start_date') or 'TBD'}` to `{h_cfg.get('end_date') or 'TBD'}`"
+            + (f" ({h_cfg['stay_days']}d stay · ~{h_cfg['effective_climbing_days']}d climbing, rhythm={h_cfg.get('climbing_rhythm')})" if h_cfg.get("stay_days") else "")
+        )
+        lines.append(
+            f"- Targets: OS **{h_cfg.get('target_onsight_grade') or 'TBD'}** / RP **{h_cfg.get('target_redpoint_grade') or 'TBD'}** | "
+            f"Focus: **{h_cfg.get('trip_focus', 'balanced')}** | Climate: **{h_cfg.get('climate_conditions', 'mild')}**"
+        )
+        lines.append(f"- Styles Climber Wants to Climb (Training Target): {r_styles}")
+        if h_cfg.get("thecrag_url"):
+            lines.append(f"- theCrag Reference: {h_cfg['thecrag_url']}")
     jl = priorities["jetlag_status"]
     fp = priorities["finger_priority"]
     tm = priorities["travel_mode"]
@@ -1578,6 +1595,22 @@ def build_climbing_holiday_prompt(
     if crag_meta.get("meta_description"):
         extra_meta += f"\n- Crag Summary Snippet: {crag_meta['meta_description']}"
 
+    rhythm_map = {
+        "two_on_one_off": "2 days on / 1 rest day",
+        "every_day_light": "Climb every day (light volume pacing)",
+        "one_on_one_off": "1 day on / 1 rest day",
+        "ai_paces": "Let AI pace rest days based on readiness and conditions",
+    }
+    rhythm_key = str(holiday_cfg.get("climbing_rhythm") or "two_on_one_off")
+    rhythm_label = rhythm_map.get(rhythm_key, "2 days on / 1 rest day")
+    stay_days = holiday_cfg.get("stay_days")
+    eff_days = int(holiday_cfg.get("effective_climbing_days") or 5)
+    stay_line = (
+        f"**{stay_days} days total stay** → ~**{eff_days} climbing days** ({rhythm_label})"
+        if stay_days
+        else f"~**{eff_days} climbing days** ({rhythm_label})"
+    )
+
     return f"""You are an expert sport-climbing coach building a practical, personalized **Climbing Holiday Strategy**.
 IMPORTANT EXECUTION RULE: Do NOT invoke any tools, shell commands, or file reads. Respond directly in Markdown.
 Write in clear, plain English with clean Markdown headings, bullets, and tables. Be honest about the athlete's real current readiness and finger strength—never fabricate past workouts.
@@ -1586,25 +1619,25 @@ Write in clear, plain English with clean Markdown headings, bullets, and tables.
 - Location / Crag Area: **{holiday_cfg.get('location') or crag_summary}** ({crag_summary})
 - theCrag URL: {holiday_cfg.get('thecrag_url') or 'Not provided'}{extra_meta}
 - Dates: `{holiday_cfg.get('start_date') or 'TBD'}` to `{holiday_cfg.get('end_date') or 'TBD'}`
-- Effective Climbing Days: **{holiday_cfg.get('effective_climbing_days', 5)} days**
+- Stay Length & Pacing Rhythm: {stay_line}
 - Long-Haul Flight / Jet-Lag on Arrival: **{'YES — allow 7-day jet-lag recovery pacing on early days' if holiday_cfg.get('jetlag_on_arrival') else 'NO — local / short travel'}**
 - Target Onsight / Volume Grades: **{holiday_cfg.get('target_onsight_grade') or 'TBD'}**
 - Target Redpoint Grades: **{holiday_cfg.get('target_redpoint_grade') or 'TBD'}**
-- Route Styles: {styles}
+- Styles the Athlete Wants to Climb (Training Target): {styles}
 - Trip Focus: {focus_map.get(holiday_cfg.get('trip_focus', 'balanced'), 'Balanced')}
 - Climate & Conditions: {clim_map.get(holiday_cfg.get('climate_conditions', 'mild'), 'Mild')}
-- 10mm Portable Finger Block Packed: **{'Yes' if holiday_cfg.get('has_portable_block') else 'No'}**
+- Portable Finger Block Packed: **{'Yes' if holiday_cfg.get('has_portable_block') else 'No'}**
 - Athlete Notes / Specific Routes: {holiday_cfg.get('extra_notes') or 'None'}
 
 ## ATHLETE LIVE DATA
 {context_pack}
 
 ## REQUIRED OUTPUT STRUCTURE (5 Sections)
-1. **Crag Demands vs. Current Readiness & Finger %BW** — compare rock/route style demands against the athlete's recent Endurance, Power Endurance, Strength, Battery, and 10mm pickup %BW.
-2. **Day-by-Day On/Off Climbing Rhythm** — a concrete table for all **{holiday_cfg.get('effective_climbing_days', 5)} effective climbing days** (plus strategic rest days), pacing jet-lag Days 1–3 conservatively if applicable, protecting skin, and grouping onsight vs. redpoint days.
-3. **Daily Crag Warm-Up & Finger Priming** — exact warmup progression (using the portable 10mm block at RIR 3–4 if packed, or progressive easy pitches + dynamic hip/thoracic mobility).
+1. **Crag Terrain vs. Your Target Styles & Readiness** — separately identify what rock/route styles exist at the crag (from the location/theCrag URL), compare them against the styles the athlete wants to climb, and check against current Endurance, Power Endurance, Strength, Battery, and finger %BW.
+2. **Day-by-Day On/Off Climbing Rhythm** — a concrete table covering the full stay (`{holiday_cfg.get('start_date') or 'Day 1'}` to `{holiday_cfg.get('end_date') or f'Day {eff_days}'}`), following **{rhythm_label}**, pacing jet-lag Days 1–3 conservatively if applicable, protecting skin, and grouping onsight vs. redpoint days.
+3. **Daily Crag Warm-Up & Finger Priming** — exact warmup progression (using the portable block at RIR 3–4 if packed, or progressive easy pitches + dynamic hip/thoracic mobility).
 4. **Target Route Tactics (Onsight vs. Redpoint, Rests, Shade/Heat & Attempt Caps)** — concrete advice on pacing, rest times (15–30 min on redpoint tries), shakeouts, clipping, and stopping before skin/pump collapse.
-5. **Finger Strength Retention & Active Rest-Day Conditioning** — exact rest-day yoga/hip/thoracic mobility, forearm extensor antagonists, evening static stretching, and when to add a tiny neural finger primer so fingers stay sharp across the trip."""
+5. **Finger Strength Retention & Active Rest-Day Conditioning** — exact rest-day mobility, forearm extensor antagonists, evening static stretching, and when to add a tiny neural finger primer so fingers stay sharp across the trip."""
 
 
 def _build_holiday_fallback_markdown(holiday_cfg: dict[str, Any], crag_meta: dict[str, Any]) -> str:
@@ -1635,6 +1668,388 @@ def _build_holiday_fallback_markdown(holiday_cfg: dict[str, Any], crag_meta: dic
         f"### 3. Rest-Day Conditioning\n"
         f"- 15–20 min evening static stretching (forearms, lats, hips) + 3×15 eccentric reverse wrist curls.\n"
     )
+
+
+def build_holiday_macro_plan_preview(
+    conn: sqlite3.Connection,
+    holiday_cfg: dict[str, Any],
+    ref_date: date | None = None,
+) -> dict[str, Any]:
+    """Deterministically build a full macro periodization wave anchored to the target Climbing Holiday."""
+    from app.analytics import _sanitize_iso_date, compute_holiday_stay_and_climbing_days
+
+    today_d = ref_date or date.today()
+    cur_mon = today_d - timedelta(days=today_d.weekday())
+    s_clean = _sanitize_iso_date(holiday_cfg.get("start_date"))
+    if not s_clean:
+        raise RuntimeError("Set a valid holiday Start Date before rebuilding the plan.")
+    e_clean = _sanitize_iso_date(holiday_cfg.get("end_date")) or s_clean
+    trip_start = date.fromisoformat(s_clean)
+    trip_end = max(trip_start, date.fromisoformat(e_clean))
+    trip_start_mon = trip_start - timedelta(days=trip_start.weekday())
+    trip_end_mon = trip_end - timedelta(days=trip_end.weekday())
+
+    rhythm = str(holiday_cfg.get("climbing_rhythm") or "two_on_one_off")
+    stay_days, eff_days = compute_holiday_stay_and_climbing_days(
+        s_clean, e_clean, rhythm, int(holiday_cfg.get("effective_climbing_days") or 5)
+    )
+    loc = str(holiday_cfg.get("location") or "").strip() or "Climbing Holiday"
+    styles = [str(x) for x in (holiday_cfg.get("route_styles") or [])]
+    wants_endurance_routes = any(
+        k in styles for k in ("Long Sustained Pitches (30m+)", "Steep Tufas & Jugs")
+    )
+    wants_crux_routes = any(
+        k in styles for k in ("Bouldery Cruxes", "Vertical / Technical Edges", "Overhanging Pockets")
+    )
+    os_grade = str(holiday_cfg.get("target_onsight_grade") or "6a+–6b+")
+    rp_grade = str(holiday_cfg.get("target_redpoint_grade") or "6c–7a+")
+    has_block = bool(holiday_cfg.get("has_portable_block", True))
+
+    # Latest non-deload pickup load for smart finger target continuity
+    last_w_row = conn.execute(
+        """
+        SELECT weight_kg, edge_mm FROM finger_sessions
+        WHERE protocol_type = 'pickup_block' AND weight_kg IS NOT NULL AND is_deload = 0
+        ORDER BY date DESC LIMIT 1
+        """
+    ).fetchone()
+    base_pickup_kg = float(last_w_row["weight_kg"]) if last_w_row else 30.0
+    base_edge = float(last_w_row["edge_mm"] or 10.0) if last_w_row else 10.0
+
+    # Determine week Mondays to generate (max 16 weeks for clean UI; include trip week)
+    week_mondays: list[date] = []
+    if trip_start_mon < cur_mon:
+        week_mondays = [cur_mon]
+    else:
+        cursor = cur_mon
+        while cursor <= trip_end_mon and len(week_mondays) < 16:
+            week_mondays.append(cursor)
+            cursor += timedelta(days=7)
+        if trip_start_mon not in week_mondays:
+            week_mondays.append(trip_start_mon)
+
+    proposed_weeks: list[dict[str, Any]] = []
+    rhythm_text = {
+        "two_on_one_off": "2 days on / 1 rest day",
+        "every_day_light": "every day light pacing",
+        "one_on_one_off": "1 day on / 1 rest day",
+        "ai_paces": "AI-paced rest days",
+    }.get(rhythm, "2 days on / 1 rest day")
+
+    def _wk_code(mon: date) -> str:
+        iso = mon.isocalendar()
+        return f"wk{iso.year % 100:02d}{iso.week:02d}"
+
+    def _make_sess(
+        wk_code: str,
+        mon: date,
+        offset_days: int,
+        session_type: str,
+        drill_type: str,
+        rope_mode: str,
+        summary: str,
+        include_finger: int = 0,
+        finger_presc: str = "",
+        finger_kg: float | None = None,
+        is_deload: int = 0,
+        rationale: str = "",
+    ) -> dict[str, Any]:
+        s_date = mon + timedelta(days=offset_days)
+        weekday = s_date.strftime("%A")
+        return {
+            "id": f"{wk_code}-{weekday.lower()[:3]}",
+            "week_code": wk_code,
+            "weekday": weekday,
+            "date": s_date.isoformat(),
+            "iso_weekday": s_date.isoweekday(),
+            "session_type": session_type,
+            "drill_type": drill_type,
+            "rope_mode": rope_mode,
+            "prescription_summary": summary,
+            "include_finger": include_finger,
+            "finger_prescription": finger_presc,
+            "finger_weight_kg": finger_kg,
+            "is_deload": is_deload,
+            "status": "planned",
+            "rationale": rationale,
+        }
+
+    for mon in week_mondays:
+        wk_code = _wk_code(mon)
+        wks_to_trip = int(round((trip_start_mon - mon).days / 7.0))
+        is_trip_week = trip_start_mon <= mon <= trip_end_mon
+
+        if is_trip_week:
+            phase = "Goal Performance Trip"
+            is_deload = 0
+            week_notes = f"{loc}: {stay_days or eff_days}d stay ({rhythm_text}) · OS {os_grade} / RP {rp_grade}."
+            primer = (
+                f"Optional portable block primer: 2×2 easy pulls (~70% load, RIR 3–4) before leaving the ground."
+                if has_block
+                else "Progressive easy warmup pitches + dynamic hip/shoulder mobility."
+            )
+            sessions = [
+                _make_sess(
+                    wk_code, mon, 1, "Endurance", "outdoor_lead_volume", "Outdoor Lead",
+                    f"{loc} Onsight & flow day ({os_grade}), pace per {rhythm_text}.",
+                    1 if has_block else 0, primer if has_block else "", None, 0,
+                    "Enjoy trip movement, protect skin, and leave reserve on early days.",
+                ),
+                _make_sess(
+                    wk_code, mon, 3, "Strength", "outdoor_redpoint", "Outdoor Lead",
+                    f"{loc} Redpoint focus ({rp_grade}): 2–3 committed burns with 20–30m full rests.",
+                    0, "", None, 0,
+                    "High-quality fresh burns spaced by full recovery.",
+                ),
+                _make_sess(
+                    wk_code, mon, 6, "Endurance", "outdoor_lead_volume", "Outdoor Lead",
+                    f"{loc} Easy closing pitches ({os_grade}) + rest-day mobility.",
+                    0, "", None, 0,
+                    "Stay healthy and finish the trip feeling strong.",
+                ),
+            ]
+        elif wks_to_trip == 1:
+            phase = "Peaking Taper"
+            is_deload = 1
+            taper_kg = round(max(20.0, base_pickup_kg - 2.5), 1)
+            week_notes = f"Cut total volume ~45–50% while keeping finger force crisp ahead of {loc}."
+            sessions = [
+                _make_sess(
+                    wk_code, mon, 1, "Endurance", "arc", "Auto-Belay",
+                    "Light 1×18–20 min easy ARC (Pump ≤ 3/10) + crisp footwork drills.",
+                    1, f"Neural primer: 2×2 @ {taper_kg} kg ({int(base_edge)}mm, RIR 3–4, 4m rest).", taper_kg, 1,
+                    "Short neural finger touch keeps fibers sharp with minimal fatigue.",
+                ),
+                _make_sess(
+                    wk_code, mon, 3, "Endurance", "route_intervals", "Lead",
+                    f"3 short indoor lead routes ({os_grade}), RPE 5–6, full 8–10m rests. No double laps.",
+                    0, "", None, 1,
+                    "Maintain clipping rhythm without accumulating forearm pump.",
+                ),
+                _make_sess(
+                    wk_code, mon, 6, "Conditioning", "static_stretch_recovery", "Floor / Mat",
+                    "Full rest / travel prep + 20 min mobility & forearm extensor antagonists.",
+                    0, "", None, 1,
+                    "Arrive fresh and hydrated for trip Day 1.",
+                ),
+            ]
+        elif wks_to_trip in (2, 3):
+            phase = "Specificity & Redpoint"
+            is_deload = 0
+            week_notes = f"Specific prep for {loc}: target {', '.join(styles) or 'mixed sport routes'} ({os_grade} / {rp_grade})."
+            thu_drill = "double_laps" if wants_endurance_routes or not wants_crux_routes else "redpoint_projecting"
+            thu_type = "Power Endurance" if thu_drill == "double_laps" else "Strength"
+            thu_desc = (
+                f"3 sets Indoor Lead Double Laps ({os_grade}), 10–12m strict rests, Pump 7–8/10."
+                if thu_drill == "double_laps"
+                else f"Indoor Lead crux-link projecting ({rp_grade}): 3 fresh burns, 12–15m rests."
+            )
+            sun_desc = (
+                f"Outdoor Lead ({os_grade}–{rp_grade}): 4–5 pitches practicing 30–60s shakeouts and calm clipping."
+                if wants_endurance_routes
+                else f"Outdoor Lead ({rp_grade}): 2–3 fresh redpoint burns with 15m rests + 2 easy pitches."
+            )
+            sessions = [
+                _make_sess(
+                    wk_code, mon, 1, "Endurance", "arc", "Spray Wall",
+                    "2×20 min easy ARC (Pump 3–4/10, 10m rest) after finger pulls.",
+                    1, f"Heavy Block Pulls: 3×3–4 @ {base_pickup_kg} kg ({int(base_edge)}mm, RIR 2, 3.5–4m rest).", base_pickup_kg, 0,
+                    "Tendon & neural recruitment while fresh; keep Tuesday free of heavy PE.",
+                ),
+                _make_sess(
+                    wk_code, mon, 3, thu_type, thu_drill, "Lead",
+                    thu_desc, 0, "", None, 0,
+                    "Tailored to your selected trip target styles.",
+                ),
+                _make_sess(
+                    wk_code, mon, 6, "Endurance" if wants_endurance_routes else "Strength",
+                    "route_intervals" if wants_endurance_routes else "outdoor_redpoint",
+                    "Outdoor Lead", sun_desc, 0, "", None, 0,
+                    "Outdoor rock specificity when weather allows.",
+                ),
+            ]
+        elif (wks_to_trip >= 4) and (wks_to_trip % 4 == 2):
+            phase = "De-load & Recovery"
+            is_deload = 1
+            deload_kg = round(max(20.0, base_pickup_kg - 2.5), 1)
+            week_notes = "Scheduled recovery week (~40% lower volume) to absorb recent build load."
+            sessions = [
+                _make_sess(
+                    wk_code, mon, 1, "Endurance", "arc", "Auto-Belay",
+                    "1×20 min very easy ARC (Pump 2–3/10) + relaxed movement.",
+                    1, f"Light Block Pulls: 2×3 @ {deload_kg} kg ({int(base_edge)}mm, RIR 3, 3.5m rest).", deload_kg, 1,
+                    "Keep fingers recruited while clearing forearm fatigue.",
+                ),
+                _make_sess(
+                    wk_code, mon, 3, "Endurance", "easy_mileage", "Lead",
+                    f"3–4 easy lead routes ({os_grade}), RPE 5–6, zero double laps.",
+                    0, "", None, 1,
+                    "Protect recovery ahead of the next build block.",
+                ),
+                _make_sess(
+                    wk_code, mon, 6, "Conditioning", "hip_thoracic_mobility", "Floor / Mat",
+                    "25 min mobility + antagonist extensors (or light outdoor crag day ≤ RPE 6).",
+                    0, "", None, 1,
+                    "Reset tissue readiness and joint comfort.",
+                ),
+            ]
+        else:
+            use_hypertrophy = wks_to_trip >= 6
+            phase = "Base & Forearm Hypertrophy" if use_hypertrophy else "Build & Power Endurance"
+            is_deload = 0
+            week_notes = (
+                "Base block: build forearm flexor muscle capacity (dynamic curls / 7:3 repeaters) + aerobic mileage."
+                if use_hypertrophy
+                else "Build block: convert muscle into crisp neural finger force and lead route fitness."
+            )
+            f_presc = (
+                "Forearm Muscle: Dynamic Finger Curls 3×10 (3s eccentric, 2m rest, 1–2 RIR) OR 7s:3s Repeaters 4×6."
+                if use_hypertrophy
+                else f"Heavy Block Pulls: 3×4 @ {base_pickup_kg} kg ({int(base_edge)}mm, RIR 2, 3.5–4m rest)."
+            )
+            sessions = [
+                _make_sess(
+                    wk_code, mon, 1, "Endurance", "arc", "Spray Wall",
+                    "2×20 min low-pump ARC (Pump ≤ 3–4/10, 10m rest).",
+                    1, f_presc, None if use_hypertrophy else base_pickup_kg, 0,
+                    "Separate pure finger stimulus from Thursday Power Endurance.",
+                ),
+                _make_sess(
+                    wk_code, mon, 3, "Power Endurance", "double_laps", "Lead",
+                    f"3 sets Indoor Lead Double Laps ({os_grade}), 10m strict rest, clean clipping.",
+                    0, "", None, 0,
+                    "Build route-linking capacity on lead terrain.",
+                ),
+                _make_sess(
+                    wk_code, mon, 6, "Strength" if wants_crux_routes else "Endurance",
+                    "outdoor_redpoint" if wants_crux_routes else "outdoor_lead_volume",
+                    "Outdoor Lead",
+                    f"Outdoor Lead ({os_grade}–{rp_grade}) + antagonist conditioning.",
+                    0, "", None, 0,
+                    "Maintain outdoor movement fluency.",
+                ),
+            ]
+
+        proposed_weeks.append(
+            {
+                "week_code": wk_code,
+                "date_range": format_week_date_range(mon.isoformat()),
+                "start_date": mon.isoformat(),
+                "phase_label": phase,
+                "is_deload": is_deload,
+                "week_notes": week_notes,
+                "sessions": sessions,
+            }
+        )
+
+    insights = [
+        f"### Macro Plan Rebuilt Around **{loc}** (`{s_clean}` → `{e_clean}`)",
+        f"- **Stay & Rhythm:** {stay_days or eff_days} days total stay → ~{eff_days} climbing days ({rhythm_text}).",
+        f"- **Target Styles (Training Focus):** {', '.join(styles) or 'Mixed sport climbing'} · OS `{os_grade}` / RP `{rp_grade}`.",
+        f"- **Generated Wave:** {len(proposed_weeks)} week(s) (`{proposed_weeks[0]['week_code']}` → `{proposed_weeks[-1]['week_code']}`), including automatic taper and goal trip week(s).",
+        "- Applying this plan saves a full backup snapshot so you can **Undo** anytime. Past weeks and already-completed sessions are preserved.",
+    ]
+    return {
+        "model_used": "Macro Holiday Periodization Engine",
+        "used_llm": False,
+        "insights_markdown": "\n".join(insights),
+        "proposed_weeks": proposed_weeks,
+    }
+
+
+def apply_holiday_macro_plan(
+    conn: sqlite3.Connection,
+    holiday_cfg: dict[str, Any],
+    proposed_weeks: list[dict[str, Any]] | None = None,
+    ref_date: date | None = None,
+) -> dict[str, Any]:
+    """Replace stale future program weeks with a holiday-anchored wave (full Undo snapshot saved)."""
+    from app.analytics import sync_holiday_goal_memory
+
+    today_d = ref_date or date.today()
+    cur_mon_iso = (today_d - timedelta(days=today_d.weekday())).isoformat()
+
+    prev_weeks = [dict(r) for r in conn.execute("SELECT * FROM program_weeks ORDER BY start_date ASC").fetchall()]
+    prev_sessions = [dict(r) for r in conn.execute("SELECT * FROM program_sessions ORDER BY date ASC").fetchall()]
+    snapshot = json.dumps({"weeks": prev_weeks, "sessions": prev_sessions})
+    loc = str(holiday_cfg.get("location") or "Climbing Holiday")
+    summary = f"Rebuilt macro plan around {loc} ({holiday_cfg.get('start_date')}–{holiday_cfg.get('end_date') or holiday_cfg.get('start_date')})"
+
+    conn.execute(
+        "INSERT INTO program_revisions (created_at, model_used, summary, snapshot_json) VALUES (?, ?, ?, ?)",
+        (utc_now_iso(), "Macro Holiday Periodization Engine", summary[:500], snapshot),
+    )
+
+    if not proposed_weeks:
+        preview = build_holiday_macro_plan_preview(conn, holiday_cfg, ref_date=today_d)
+        proposed_weeks = preview["proposed_weeks"]
+
+    # Preserve completed/modified sessions in current & future weeks
+    preserved_rows = conn.execute(
+        "SELECT * FROM program_sessions WHERE date >= ? AND status IN ('completed', 'modified')",
+        (cur_mon_iso,),
+    ).fetchall()
+    preserved_by_date = {str(r["date"]): dict(r) for r in preserved_rows}
+
+    # Remove stale unlogged future sessions & future weeks (including old Goal Performance Trip weeks)
+    conn.execute(
+        "DELETE FROM program_sessions WHERE date >= ? AND status NOT IN ('completed', 'modified')",
+        (cur_mon_iso,),
+    )
+    conn.execute("DELETE FROM program_weeks WHERE start_date >= ?", (cur_mon_iso,))
+
+    weeks_to_upsert: list[dict[str, Any]] = []
+    sessions_to_upsert: list[dict[str, Any]] = []
+    now = utc_now_iso()
+    for pw in proposed_weeks:
+        wk = str(pw["week_code"]).lower()
+        w_start = str(pw["start_date"])[:10]
+        weeks_to_upsert.append(
+            {
+                "week_code": wk,
+                "date_range": pw.get("date_range") or format_week_date_range(w_start),
+                "start_date": w_start,
+                "phase_label": pw.get("phase_label") or "Build",
+                "is_deload": int(pw.get("is_deload", 0)),
+                "week_notes": pw.get("week_notes") or "",
+                "source": "holiday_rebuilt",
+                "updated_at": now,
+            }
+        )
+        for ps in pw.get("sessions", []):
+            s_date = str(ps["date"])[:10]
+            if s_date in preserved_by_date:
+                continue
+            sessions_to_upsert.append(
+                {
+                    "id": str(ps.get("id") or f"{wk}-{str(ps.get('weekday', 'mon')).lower()[:3]}"),
+                    "week_code": wk,
+                    "weekday": ps.get("weekday") or date.fromisoformat(s_date).strftime("%A"),
+                    "date": s_date,
+                    "iso_weekday": int(ps.get("iso_weekday") or date.fromisoformat(s_date).isoweekday()),
+                    "session_type": ps.get("session_type") or "Endurance",
+                    "drill_type": ps.get("drill_type") or "arc",
+                    "rope_mode": ps.get("rope_mode") or "General",
+                    "prescription_summary": ps.get("prescription_summary") or "",
+                    "include_finger": int(ps.get("include_finger", 0)),
+                    "finger_prescription": ps.get("finger_prescription") or "",
+                    "finger_weight_kg": ps.get("finger_weight_kg"),
+                    "is_deload": int(ps.get("is_deload", 0)),
+                    "status": "planned",
+                    "rationale": ps.get("rationale") or "",
+                    "updated_at": now,
+                }
+            )
+
+    upsert_program_weeks(conn, weeks_to_upsert)
+    upsert_program_sessions(conn, sessions_to_upsert)
+    sync_holiday_goal_memory(conn, holiday_cfg)
+    return {
+        "applied_weeks": len(weeks_to_upsert),
+        "applied_sessions": len(sessions_to_upsert),
+        "preserved_logged_sessions": len(preserved_by_date),
+        "summary": summary,
+    }
 
 
 async def run_climbing_holiday_analysis(
