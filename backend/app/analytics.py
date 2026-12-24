@@ -644,68 +644,83 @@ def compute_training_priorities_and_travel(
     ]
 
     # 1. Jet-Lag 7-Day Window Detection
+    # Priority 1: Explicit user arrival date in Traveling Mode is authoritative
+    # (never overridden by delayed Watch workouts or old travel log entries).
     arrival_candidates: list[tuple[date, str, float]] = []
-    if t_cfg.get("international_arrival_date"):
+    explicit_arr_iso = _sanitize_iso_date(t_cfg.get("international_arrival_date"))
+    if explicit_arr_iso:
+        ad = date.fromisoformat(explicit_arr_iso)
+        if ad <= ref_d:
+            arrival_candidates.append((ad, "travel_mode", float(t_cfg.get("timezone_shift_hours") or 6)))
+    else:
+        # Priority 2: Explicit travel / jet-lag log notes
+        jetlag_re = re.compile(r"\bjet[- ]?lag\b", re.IGNORECASE)
+        travel_log_dates: list[date] = []
+        for c in c_rows:
+            cd_str = str(c.get("date") or "")[:10]
+            if not cd_str or cd_str > ref_iso:
+                continue
+            loc = str(c.get("location_style") or "")
+            notes = str(c.get("raw_notes") or "")
+            if loc == "Recovery / Travel" or jetlag_re.search(notes):
+                log_d = date.fromisoformat(cd_str)
+                travel_log_dates.append(log_d)
+                arrival_candidates.append((log_d, "travel_log", 6.0))
+
+        # Priority 3: >=3h timezone jumps from watch_workouts (only when gap <= 7 days
+        # and no travel_log date already covers the window).
+        prev_off: float | None = None
+        prev_tz: str | None = None
+        prev_d: date | None = None
         try:
-            ad = date.fromisoformat(str(t_cfg["international_arrival_date"])[:10])
-            if ad <= ref_d:
-                arrival_candidates.append((ad, "travel_mode", float(t_cfg.get("timezone_shift_hours") or 6)))
-        except ValueError:
+            tz_rows = conn.execute(
+                "SELECT date, timezone FROM watch_workouts WHERE timezone IS NOT NULL ORDER BY start_time ASC"
+            ).fetchall()
+            for r in tz_rows:
+                cur_d_str = str(r["date"])[:10]
+                if cur_d_str > ref_iso:
+                    continue
+                cur_d = date.fromisoformat(cur_d_str)
+                tz_name = str(r["timezone"])
+                off = _tz_offset_hours(tz_name, cur_d_str)
+                if off is not None and prev_off is not None and prev_d is not None and tz_name != prev_tz:
+                    shift = abs(off - prev_off)
+                    gap_days = (cur_d - prev_d).days
+                    covered_by_log = any(prev_d <= ld <= cur_d for ld in travel_log_dates)
+                    if shift >= 3.0 and gap_days <= 7 and not covered_by_log:
+                        arrival_candidates.append((cur_d, f"watch_tz ({prev_tz}→{tz_name})", shift))
+                if off is not None:
+                    prev_off = off
+                    prev_tz = tz_name
+                    prev_d = cur_d
+        except sqlite3.OperationalError:
             pass
 
-    # Detect >=3h IANA timezone jumps from watch_workouts
-    prev_off: float | None = None
-    prev_tz: str | None = None
-    try:
-        tz_rows = conn.execute(
-            "SELECT date, timezone FROM watch_workouts WHERE timezone IS NOT NULL ORDER BY start_time ASC"
-        ).fetchall()
-        for r in tz_rows:
-            cur_d_str = str(r["date"])[:10]
-            if cur_d_str > ref_iso:
-                continue
-            tz_name = str(r["timezone"])
-            off = _tz_offset_hours(tz_name, cur_d_str)
-            if off is not None and prev_off is not None and tz_name != prev_tz:
-                shift = abs(off - prev_off)
-                if shift >= 3.0:
-                    arrival_candidates.append((date.fromisoformat(cur_d_str), f"watch_tz ({prev_tz}→{tz_name})", shift))
-            if off is not None:
-                prev_off = off
-                prev_tz = tz_name
-    except sqlite3.OperationalError:
-        pass
-
-    # Detect >=3h offset shifts from daily_health.timezone
-    prev_h_off: float | None = None
-    try:
-        h_tz_rows = conn.execute(
-            "SELECT date, timezone FROM daily_health WHERE timezone IS NOT NULL ORDER BY date ASC"
-        ).fetchall()
-        for r in h_tz_rows:
-            cur_d_str = str(r["date"])[:10]
-            if cur_d_str > ref_iso:
-                continue
-            off = _tz_offset_hours(r["timezone"], cur_d_str)
-            if off is not None and prev_h_off is not None:
-                shift = abs(off - prev_h_off)
-                if shift >= 3.0:
-                    arrival_candidates.append((date.fromisoformat(cur_d_str), "watch_sleep_tz", shift))
-            if off is not None:
-                prev_h_off = off
-    except sqlite3.OperationalError:
-        pass
-
-    # Detect explicit travel / jet-lag log notes
-    jetlag_re = re.compile(r"\bjet[- ]?lag\b", re.IGNORECASE)
-    for c in c_rows:
-        cd_str = str(c.get("date") or "")[:10]
-        if not cd_str or cd_str > ref_iso:
-            continue
-        loc = str(c.get("location_style") or "")
-        notes = str(c.get("raw_notes") or "")
-        if loc == "Recovery / Travel" or jetlag_re.search(notes):
-            arrival_candidates.append((date.fromisoformat(cd_str), "travel_log", 6.0))
+        # Detect >=3h offset shifts from daily_health.timezone (only when gap <= 7 days
+        # and no travel_log date already covers the window).
+        prev_h_off: float | None = None
+        prev_h_d: date | None = None
+        try:
+            h_tz_rows = conn.execute(
+                "SELECT date, timezone FROM daily_health WHERE timezone IS NOT NULL ORDER BY date ASC"
+            ).fetchall()
+            for r in h_tz_rows:
+                cur_d_str = str(r["date"])[:10]
+                if cur_d_str > ref_iso:
+                    continue
+                cur_d = date.fromisoformat(cur_d_str)
+                off = _tz_offset_hours(r["timezone"], cur_d_str)
+                if off is not None and prev_h_off is not None and prev_h_d is not None:
+                    shift = abs(off - prev_h_off)
+                    gap_days = (cur_d - prev_h_d).days
+                    covered_by_log = any(prev_h_d <= ld <= cur_d for ld in travel_log_dates)
+                    if shift >= 3.0 and gap_days <= 7 and not covered_by_log:
+                        arrival_candidates.append((cur_d, "watch_sleep_tz", shift))
+                if off is not None:
+                    prev_h_off = off
+                    prev_h_d = cur_d
+        except sqlite3.OperationalError:
+            pass
 
     jetlag_status: dict[str, Any] = {
         "active": False,

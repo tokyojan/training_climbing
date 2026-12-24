@@ -232,6 +232,27 @@ describe('travel, jet-lag, finger detraining priority & conditioning', () => {
     assert.equal(res.jetlag.active, false);
   });
 
+  it('keeps explicit arrival date authoritative over later Recovery / Travel log entries', () => {
+    const res = computeClientFingerAndJetlagStatus({
+      entries: [
+        makeClimb({
+          id: 'c-late-travel',
+          date: '2026-12-17',
+          location_style: 'Recovery / Travel',
+          notes: 'jet-lag note',
+        }),
+      ],
+      travelMode: {
+        ...DEFAULT_TRAVEL_MODE,
+        enabled: true,
+        international_arrival_date: '2026-12-09',
+      },
+      targetDate: '2026-12-23',
+    });
+    assert.equal(res.jetlag.active, false);
+    assert.equal(res.jetlag.arrival_date, null);
+  });
+
   it('provides 3 tendon/neural and 3 forearm muscle elite protocols with quickSpec', () => {
     assert.equal(FINGER_EXERCISE_CATALOG.length, 6);
     const tendon = FINGER_EXERCISE_CATALOG.filter((e) => e.category === 'tendon_neural');

@@ -734,7 +734,7 @@ def test_privacy_and_security_hardening() -> None:
 
     # Verify iPhone 18 Pro PWA assets built into docs/
     docs_sw = (PROJECT_ROOT / "docs" / "sw.js").read_text(encoding="utf-8")
-    assert "climblog-pwa-v13" in docs_sw
+    assert "climblog-pwa-v14" in docs_sw
     assert (PROJECT_ROOT / "docs" / "apple-touch-icon.png").is_file()
     docs_html = (PROJECT_ROOT / "docs" / "index.html").read_text(encoding="utf-8")
     assert "viewport-fit=cover" in docs_html
@@ -1356,6 +1356,81 @@ def test_conditioning_jetlag_finger_priority_travel_and_holiday(tmp_path: Path) 
         pr_after = compute_training_priorities_and_travel(conn, ref_date="2026-12-10", program_sessions=sample_ps)
         assert pr_after["finger_priority"]["status"] == "on_track"
         assert pr_after["finger_priority"]["effective_days_since"] == 1
+
+        # Explicit user arrival date (2026-12-09) must NOT be overridden by a later Watch tz jump (2026-12-17)
+        upsert_watch_workouts(
+            conn,
+            [
+                {
+                    "external_id": "tz-late",
+                    "date": "2026-12-17",
+                    "start_time": "2026-12-17 18:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 45.0,
+                    "active_kcal": None,
+                    "hr_avg": None,
+                    "hr_min": None,
+                    "hr_max": None,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "Asia/Tokyo",
+                    "indoor": 1,
+                }
+            ],
+        )
+        save_travel_mode_config(conn, {"enabled": True, "international_arrival_date": "2026-12-09"})
+        pr_exp_active = compute_training_priorities_and_travel(conn, ref_date="2026-12-12", program_sessions=sample_ps)
+        assert pr_exp_active["jetlag_status"]["active"] is True
+        assert pr_exp_active["jetlag_status"]["arrival_date"] == "2026-12-09"
+        assert pr_exp_active["jetlag_status"]["day_index"] == 4
+        assert pr_exp_active["jetlag_status"]["source"] == "travel_mode"
+
+        pr_exp_done = compute_training_priorities_and_travel(conn, ref_date="2026-12-23", program_sessions=sample_ps)
+        assert pr_exp_done["jetlag_status"]["active"] is False
+        assert pr_exp_done["jetlag_status"]["arrival_date"] is None
+
+        # Without explicit arrival date, an 11-day gap between Watch workouts must NOT trigger a false landing date
+        db_gap = tmp_path / "tz_gap.db"
+        init_db(db_gap)
+    with db_session(db_gap) as conn_gap:
+        upsert_watch_workouts(
+            conn_gap,
+            [
+                {
+                    "external_id": "gap-1",
+                    "date": "2026-12-06",
+                    "start_time": "2026-12-06 12:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 60.0,
+                    "active_kcal": None,
+                    "hr_avg": None,
+                    "hr_min": None,
+                    "hr_max": None,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "Asia/Tokyo",
+                    "indoor": 1,
+                },
+                {
+                    "external_id": "gap-2",
+                    "date": "2026-12-17",
+                    "start_time": "2026-12-17 18:00:00",
+                    "activity_type": "Climbing",
+                    "duration_min": 60.0,
+                    "active_kcal": None,
+                    "hr_avg": None,
+                    "hr_min": None,
+                    "hr_max": None,
+                    "temp_c": None,
+                    "humidity_pct": None,
+                    "timezone": "Europe/Rome",
+                    "indoor": 1,
+                },
+            ],
+        )
+        pr_gap = compute_training_priorities_and_travel(conn_gap, ref_date="2026-12-23")
+        assert pr_gap["jetlag_status"]["active"] is False
+        assert pr_gap["jetlag_status"]["arrival_date"] is None
 
 
 def test_date_sanitization_holiday_macro_plan_elite_finger_and_session_batch_overload(tmp_path: Path) -> None:
